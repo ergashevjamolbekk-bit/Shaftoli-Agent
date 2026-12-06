@@ -49,6 +49,12 @@ data class AgentToolPlan(
         get() = needsContacts || needsGmail || needsDriveSearch || needsDriveAnalysis || needsCalendar
 }
 
+data class EmailReplyAiResult(
+    val analysisSummary: String,
+    val replySubject: String,
+    val replyBody: String,
+)
+
 class WorkspaceAiAgent {
     companion object {
         private const val TAG = "WorkspaceAiAgent"
@@ -510,6 +516,77 @@ class WorkspaceAiAgent {
         if (accumulated.isBlank()) {
             throw IllegalStateException("Email bo'yicha javob bo'sh qaytdi.")
         }
+    }
+
+    private val emailReplySchema = Schema.obj(
+        properties = mapOf(
+            "analysisSummary" to Schema.string(description = "Concise 2-4 sentence analysis of the email's main message, sender intent, and key action items."),
+            "replySubject" to Schema.string(description = "Clean reply subject starting with 'Re: '."),
+            "replyBody" to Schema.string(description = "Polite, natural, complete email reply body ready to send."),
+        )
+    )
+
+    private fun createEmailReplyModel(modelName: String, level: ThinkingLevel, languageCode: String): GenerativeModel =
+        Firebase.ai.generativeModel(
+            modelName = modelName,
+            generationConfig = generationConfig {
+                responseMimeType = "application/json"
+                responseSchema = emailReplySchema
+                maxOutputTokens = 2048
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = level
+                }
+            },
+            systemInstruction = content {
+                text(
+                    """
+                    You are an expert email assistant.
+                    1. Write `analysisSummary` in ${languageDisplayName(languageCode)}: briefly summarize what the email is about, tone/urgency, and what the sender expects.
+                    2. Write `replySubject` as a clean `Re: ...` subject line.
+                    3. Write `replyBody` as a polite, helpful, ready-to-send reply. Unless the user's custom instruction specifies another language, reply in the same language as the incoming email (or ${languageDisplayName(languageCode)} if unclear). Do not include markdown code fences.
+                    """.trimIndent()
+                )
+            }
+        )
+
+    suspend fun draftEmailReply(
+        email: GmailMessageItem,
+        customInstruction: String,
+        languageCode: String,
+    ): EmailReplyAiResult {
+        val primary = createEmailReplyModel(PRIMARY_MODEL, ThinkingLevel.LOW, languageCode)
+        val fallback = createEmailReplyModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL, languageCode)
+
+        val userInstr = customInstruction.trim().ifBlank {
+            "Xabarni tahlil qilib, munosib, samimiy va professional javob xati tayyorla."
+        }
+        val prompt = """
+            From: ${email.from}
+            Subject: ${email.subject}
+            Date: ${email.date}
+            Email Body:
+            ${email.body.take(10_000)}
+
+            User instruction for reply: $userInstr
+        """.trimIndent()
+
+        val jsonStr = runWithFallback(primary, fallback) { model ->
+            val sb = StringBuilder()
+            model.generateContentStream(prompt).collect { chunk ->
+                sb.append(chunk.text.orEmpty())
+            }
+            sb.toString()
+        }
+        if (jsonStr.isBlank()) {
+            throw IllegalStateException("AI email javobini tuza olmadi.")
+        }
+        val obj = JSONObject(jsonStr)
+        val defaultSubject = if (email.subject.lowercase().startsWith("re:")) email.subject else "Re: ${email.subject}"
+        return EmailReplyAiResult(
+            analysisSummary = obj.optString("analysisSummary").ifBlank { "Email tahlil qilindi." },
+            replySubject = obj.optString("replySubject").ifBlank { defaultSubject },
+            replyBody = obj.optString("replyBody").ifBlank { "Assalomu alaykum! Xabaringiz uchun rahmat." },
+        )
     }
 
     private fun extractReadableDocumentText(bytes: ByteArray, mimeType: String): String {

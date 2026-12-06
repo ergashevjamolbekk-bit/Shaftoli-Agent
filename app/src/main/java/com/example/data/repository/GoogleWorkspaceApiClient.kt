@@ -14,8 +14,14 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -52,6 +58,7 @@ class GoogleWorkspaceApiClient(
         private const val TAG = "WorkspaceApiClient"
         private const val MAX_INLINE_BYTES = 15 * 1024 * 1024 // Keep safely under Gemini 20MB limit
         private const val MAX_LOCAL_FILE_BYTES = 35 * 1024 * 1024
+        private const val MAX_UPLOAD_FILE_BYTES = 25 * 1024 * 1024
         private const val FOLDER_CACHE_TTL_MS = 90_000L
         private val ACTIVATION_URL_REGEX = Regex("https://console\\.developers\\.google\\.com/apis/api/[^\\s\"']+")
     }
@@ -65,6 +72,20 @@ class GoogleWorkspaceApiClient(
     @Volatile
     private var cachedFoldersAtMs: Long = 0L
 
+    private fun throwIfUnauthorizedOrScopeError(code: Int, rawBody: String) {
+        if (code == 401) {
+            throw WorkspaceUnauthorizedException("Google Workspace tokeni eskirgan (401). Qayta ruxsat bering.")
+        }
+        if (code == 403) {
+            val lower = rawBody.lowercase(Locale.ROOT)
+            if ("insufficient" in lower || "access_token_scope_insufficient" in lower) {
+                throw WorkspaceUnauthorizedException(
+                    "Yangi yozish/yuborish amallari uchun Google Workspace ruxsatini yangilash kerak."
+                )
+            }
+        }
+    }
+
     private fun executeGet(url: String, accessToken: String): String {
         val request = Request.Builder()
             .url(url)
@@ -74,13 +95,50 @@ class GoogleWorkspaceApiClient(
             .build()
         httpClient.newCall(request).execute().use { response ->
             val bodyStr = response.body?.string().orEmpty()
-            if (response.code == 401) {
-                throw WorkspaceUnauthorizedException("Google Workspace tokeni eskirgan (401). Qayta ruxsat bering.")
-            }
+            throwIfUnauthorizedOrScopeError(response.code, bodyStr)
             if (!response.isSuccessful) {
                 throwIfApiDisabled(bodyStr, url)
                 val errMsg = parseGoogleErrorMessage(bodyStr) ?: "HTTP ${response.code}"
                 throw IOException("Workspace API xatoligi: $errMsg")
+            }
+            return bodyStr
+        }
+    }
+
+    private fun executePostJson(url: String, accessToken: String, jsonBody: JSONObject): String {
+        val reqBody = jsonBody.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+        val request = Request.Builder()
+            .url(url)
+            .addHeader("Authorization", "Bearer $accessToken")
+            .addHeader("Accept", "application/json")
+            .post(reqBody)
+            .build()
+        httpClient.newCall(request).execute().use { response ->
+            val bodyStr = response.body?.string().orEmpty()
+            throwIfUnauthorizedOrScopeError(response.code, bodyStr)
+            if (!response.isSuccessful) {
+                throwIfApiDisabled(bodyStr, url)
+                val errMsg = parseGoogleErrorMessage(bodyStr) ?: "HTTP ${response.code}"
+                throw IOException("Workspace API xatoligi: $errMsg")
+            }
+            return bodyStr
+        }
+    }
+
+    private fun executePostMultipart(url: String, accessToken: String, body: RequestBody): String {
+        val request = Request.Builder()
+            .url(url)
+            .addHeader("Authorization", "Bearer $accessToken")
+            .addHeader("Accept", "application/json")
+            .post(body)
+            .build()
+        httpClient.newCall(request).execute().use { response ->
+            val bodyStr = response.body?.string().orEmpty()
+            throwIfUnauthorizedOrScopeError(response.code, bodyStr)
+            if (!response.isSuccessful) {
+                throwIfApiDisabled(bodyStr, url)
+                val errMsg = parseGoogleErrorMessage(bodyStr) ?: "HTTP ${response.code}"
+                throw IOException("Faylni yuklashda xatolik: $errMsg")
             }
             return bodyStr
         }
@@ -97,8 +155,14 @@ class GoogleWorkspaceApiClient(
             .get()
             .build()
         httpClient.newCall(request).execute().use { response ->
-            if (response.code == 401) {
-                throw WorkspaceUnauthorizedException("Google Workspace tokeni eskirgan (401). Qayta ruxsat bering.")
+            if (response.code == 401 || response.code == 403) {
+                val peekErr = if (response.code == 403) response.body?.string().orEmpty() else ""
+                throwIfUnauthorizedOrScopeError(response.code, peekErr)
+                if (response.code == 403) {
+                    throwIfApiDisabled(peekErr, url)
+                    val errMsg = parseGoogleErrorMessage(peekErr) ?: "HTTP 403"
+                    throw IOException("Faylni yuklab olishda xatolik: $errMsg")
+                }
             }
             if (!response.isSuccessful) {
                 val errBody = response.body?.string().orEmpty()
@@ -179,6 +243,7 @@ class GoogleWorkspaceApiClient(
                 var subject = "(Mavzusiz)"
                 var from = "Noma'lum jo'natuvchi"
                 var date = ""
+                var messageIdHeader: String? = null
                 if (headers != null) {
                     for (h in 0 until headers.length()) {
                         val header = headers.getJSONObject(h)
@@ -186,6 +251,7 @@ class GoogleWorkspaceApiClient(
                             "subject" -> subject = header.optString("value").ifBlank { "(Mavzusiz)" }
                             "from" -> from = header.optString("value").ifBlank { "Noma'lum" }
                             "date" -> date = header.optString("value")
+                            "message-id" -> messageIdHeader = header.optString("value").takeIf { it.isNotBlank() }
                         }
                     }
                 }
@@ -199,6 +265,7 @@ class GoogleWorkspaceApiClient(
                         date = date,
                         snippet = snippet,
                         body = extractedBody.take(12000),
+                        messageIdHeader = messageIdHeader,
                     )
                 )
             } catch (e: WorkspaceUnauthorizedException) {
@@ -208,6 +275,68 @@ class GoogleWorkspaceApiClient(
             }
         }
         result
+    }
+
+    fun extractEmailAddress(fromHeader: String): String {
+        val angleMatch = Regex("<([^<>\\s]+@[^<>\\s]+)>").find(fromHeader)
+        if (angleMatch != null) return angleMatch.groupValues[1].trim()
+        val bareMatch = Regex("[A-Za-z0-9._%+\\-]+@[A-Za-z0-9.\\-]+\\.[A-Za-z]{2,}").find(fromHeader)
+        return bareMatch?.value?.trim() ?: fromHeader.trim()
+    }
+
+    suspend fun sendGmailReply(
+        accessToken: String,
+        toEmail: String,
+        subject: String,
+        bodyText: String,
+        threadId: String? = null,
+        inReplyTo: String? = null,
+    ): String = withContext(Dispatchers.IO) {
+        val cleanTo = extractEmailAddress(toEmail)
+        require(cleanTo.contains("@")) { "Qabul qiluvchi email manzili noto'g'ri." }
+        val normalizedSubject = subject.trim().let { raw ->
+            when {
+                raw.isBlank() -> "Re: Javob"
+                raw.lowercase(Locale.ROOT).startsWith("re:") -> raw
+                else -> "Re: $raw"
+            }
+        }
+        val encodedSubject = "=?UTF-8?B?${Base64.encodeToString(normalizedSubject.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)}?="
+        val encodedBody = Base64.encodeToString(bodyText.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+            .chunked(76)
+            .joinToString("\r\n")
+
+        val mimeMessage = buildString {
+            append("To: ").append(cleanTo).append("\r\n")
+            append("Subject: ").append(encodedSubject).append("\r\n")
+            if (!inReplyTo.isNullOrBlank()) {
+                append("In-Reply-To: ").append(inReplyTo.trim()).append("\r\n")
+                append("References: ").append(inReplyTo.trim()).append("\r\n")
+            }
+            append("MIME-Version: 1.0\r\n")
+            append("Content-Type: text/plain; charset=\"UTF-8\"\r\n")
+            append("Content-Transfer-Encoding: base64\r\n")
+            append("\r\n")
+            append(encodedBody)
+        }
+        val rawEncoded = Base64.encodeToString(
+            mimeMessage.toByteArray(Charsets.UTF_8),
+            Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING
+        )
+        val payload = JSONObject().apply {
+            put("raw", rawEncoded)
+            if (!threadId.isNullOrBlank()) {
+                put("threadId", threadId)
+            }
+        }
+        val resp = JSONObject(
+            executePostJson(
+                url = "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
+                accessToken = accessToken,
+                jsonBody = payload,
+            )
+        )
+        resp.optString("id", "sent")
     }
 
     private fun extractGmailBody(payload: JSONObject?): String {
@@ -296,7 +425,7 @@ class GoogleWorkspaceApiClient(
             .addQueryParameter("q", qParam)
             .addQueryParameter("pageSize", pageSize.coerceIn(1, 200).toString())
             .addQueryParameter("orderBy", "modifiedTime desc")
-            .addQueryParameter("fields", "files(id,name,mimeType,size,modifiedTime,webViewLink,thumbnailLink,parents)")
+            .addQueryParameter("fields", "files(id,name,mimeType,size,modifiedTime,webViewLink,thumbnailLink,parents,shortcutDetails)")
             .build()
             .toString()
 
@@ -304,27 +433,87 @@ class GoogleWorkspaceApiClient(
         val files = json.optJSONArray("files") ?: return emptyList()
         val list = mutableListOf<DriveFileItem>()
         for (i in 0 until files.length()) {
-            val f = files.getJSONObject(i)
-            val parentsJson = f.optJSONArray("parents")
-            val parents = if (parentsJson != null) {
-                List(parentsJson.length()) { idx -> parentsJson.optString(idx) }.filter { it.isNotBlank() }
-            } else {
-                emptyList()
-            }
-            list.add(
-                DriveFileItem(
-                    id = f.optString("id"),
-                    name = f.optString("name", "Nomsiz fayl"),
-                    mimeType = f.optString("mimeType", "application/octet-stream"),
-                    sizeBytes = f.optString("size", "0").toLongOrNull() ?: 0L,
-                    modifiedTime = f.optString("modifiedTime"),
-                    webViewLink = f.optString("webViewLink").takeIf { it.isNotBlank() },
-                    thumbnailLink = f.optString("thumbnailLink").takeIf { it.isNotBlank() },
-                    parents = parents,
-                )
-            )
+            list.add(parseDriveFile(files.getJSONObject(i)))
         }
         return list
+    }
+
+    private fun parseDriveFile(f: JSONObject): DriveFileItem {
+        val parentsJson = f.optJSONArray("parents")
+        val parents = if (parentsJson != null) {
+            List(parentsJson.length()) { idx -> parentsJson.optString(idx) }.filter { it.isNotBlank() }
+        } else {
+            emptyList()
+        }
+        val shortcutObj = f.optJSONObject("shortcutDetails")
+        val shortcutTargetId = shortcutObj?.optString("targetId")?.takeIf { it.isNotBlank() }
+        val shortcutTargetMimeType = shortcutObj?.optString("targetMimeType")?.takeIf { it.isNotBlank() }
+        return DriveFileItem(
+            id = f.optString("id"),
+            name = f.optString("name", "Nomsiz fayl"),
+            mimeType = f.optString("mimeType", "application/octet-stream"),
+            sizeBytes = f.optString("size", "0").toLongOrNull() ?: 0L,
+            modifiedTime = f.optString("modifiedTime"),
+            webViewLink = f.optString("webViewLink").takeIf { it.isNotBlank() },
+            thumbnailLink = f.optString("thumbnailLink").takeIf { it.isNotBlank() },
+            parents = parents,
+            shortcutTargetId = shortcutTargetId,
+            shortcutTargetMimeType = shortcutTargetMimeType,
+        )
+    }
+
+    suspend fun createDriveFolder(
+        accessToken: String,
+        folderName: String,
+        parentFolderId: String? = null,
+    ): DriveFileItem = withContext(Dispatchers.IO) {
+        val trimmed = folderName.trim()
+        require(trimmed.isNotBlank()) { "Papka nomi bo'sh bo'lishi mumkin emas." }
+        val payload = JSONObject().apply {
+            put("name", trimmed)
+            put("mimeType", "application/vnd.google-apps.folder")
+            if (!parentFolderId.isNullOrBlank()) {
+                put("parents", JSONArray().put(parentFolderId))
+            }
+        }
+        val url = "https://www.googleapis.com/drive/v3/files?fields=id,name,mimeType,size,modifiedTime,webViewLink,thumbnailLink,parents"
+        val json = JSONObject(executePostJson(url, accessToken, payload))
+        cachedFoldersAtMs = 0L // Invalidate folder cache so new folder is immediately visible
+        parseDriveFile(json)
+    }
+
+    suspend fun uploadDriveFile(
+        accessToken: String,
+        fileName: String,
+        mimeType: String,
+        bytes: ByteArray,
+        parentFolderId: String? = null,
+    ): DriveFileItem = withContext(Dispatchers.IO) {
+        val trimmed = fileName.trim().ifBlank { "Yuklangan_fayl" }
+        if (bytes.size > MAX_UPLOAD_FILE_BYTES) {
+            throw IOException("Yuklanadigan fayl hajmi ${MAX_UPLOAD_FILE_BYTES / (1024 * 1024)} MB dan oshmasligi kerak.")
+        }
+        val resolvedMime = mimeType.ifBlank { "application/octet-stream" }
+        val metadataJson = JSONObject().apply {
+            put("name", trimmed)
+            put("mimeType", resolvedMime)
+            if (!parentFolderId.isNullOrBlank()) {
+                put("parents", JSONArray().put(parentFolderId))
+            }
+        }
+        val metadataPart = metadataJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+        val contentMediaType = resolvedMime.toMediaTypeOrNull() ?: "application/octet-stream".toMediaType()
+        val filePart = bytes.toRequestBody(contentMediaType)
+
+        val multipartBody = MultipartBody.Builder()
+            .setType("multipart/related".toMediaType())
+            .addPart(metadataPart)
+            .addPart(filePart)
+            .build()
+
+        val url = "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,mimeType,size,modifiedTime,webViewLink,thumbnailLink,parents"
+        val json = JSONObject(executePostMultipart(url, accessToken, multipartBody))
+        parseDriveFile(json)
     }
 
     suspend fun listAllFolders(
@@ -475,6 +664,103 @@ class GoogleWorkspaceApiClient(
         items.filter { it.isFolder } + items.filterNot { it.isFolder }
     }
 
+    suspend fun listComputerSyncedItems(
+        accessToken: String,
+        query: String = "",
+        parentFolderId: String? = null,
+        pageSize: Int = 60,
+    ): List<DriveFileItem> = withContext(Dispatchers.IO) {
+        if (!parentFolderId.isNullOrBlank()) {
+            val direct = listDriveFolderContents(accessToken, parentFolderId, pageSize)
+            if (query.isBlank()) return@withContext direct
+            val subfolders = direct.filter { it.isFolder }.take(5)
+            val nested = if (subfolders.isNotEmpty()) {
+                coroutineScope {
+                    subfolders.map { sub ->
+                        async {
+                            runCatching { listDriveFolderContents(accessToken, sub.effectiveId, 40) }
+                                .getOrDefault(emptyList())
+                        }
+                    }.awaitAll().flatten()
+                }
+            } else {
+                emptyList()
+            }
+            return@withContext UzbekSmartSearch.rankFilesHeuristically(query, (direct + nested).distinctBy { it.id })
+        }
+
+        val (rootId, ownedFolders, folderShortcuts) = coroutineScope {
+            val rootDeferred = async {
+                runCatching {
+                    val rootJson = JSONObject(
+                        executeGet("https://www.googleapis.com/drive/v3/files/root?fields=id", accessToken)
+                    )
+                    rootJson.optString("id").takeIf { it.isNotBlank() } ?: "root"
+                }.getOrDefault("root")
+            }
+            val foldersDeferred = async {
+                fetchDriveQuery(
+                    accessToken = accessToken,
+                    qParam = "trashed = false and mimeType = 'application/vnd.google-apps.folder' and 'me' in owners",
+                    pageSize = 200,
+                )
+            }
+            val shortcutsDeferred = async {
+                runCatching {
+                    fetchDriveQuery(
+                        accessToken = accessToken,
+                        qParam = "trashed = false and mimeType = 'application/vnd.google-apps.shortcut' and shortcutDetails.targetMimeType = 'application/vnd.google-apps.folder'",
+                        pageSize = 50,
+                    )
+                }.getOrDefault(emptyList())
+            }
+            Triple(rootDeferred.await(), foldersDeferred.await(), shortcutsDeferred.await())
+        }
+
+        val knownIds = ownedFolders.map { it.id }.toSet()
+        // In Drive API v3, folders synced under "Computers" sit outside My Drive's rootId tree
+        val computerRoots = ownedFolders.filter { folder ->
+            folder.id != rootId && (
+                folder.parents.isEmpty() ||
+                    folder.parents.none { p -> p == rootId || p in knownIds }
+                )
+        }
+        val commonComputerKeywords = listOf(
+            "my laptop", "my computer", "kompyuter", "desktop", "laptop",
+            "macbook", "ish stoli", "pc", "windows"
+        )
+        val namedComputerFallback = if (computerRoots.isEmpty() && folderShortcuts.isEmpty()) {
+            ownedFolders.filter { folder ->
+                val lower = folder.name.lowercase(Locale.ROOT)
+                commonComputerKeywords.any { kw -> kw in lower }
+            }
+        } else {
+            emptyList()
+        }
+
+        val topComputerNodes = (computerRoots + folderShortcuts + namedComputerFallback)
+            .distinctBy { it.effectiveId }
+
+        if (query.isBlank()) {
+            return@withContext topComputerNodes.take(pageSize)
+        }
+
+        val childrenPool = if (topComputerNodes.isNotEmpty()) {
+            coroutineScope {
+                topComputerNodes.take(6).map { node ->
+                    async {
+                        runCatching { listDriveFolderContents(accessToken, node.effectiveId, 50) }
+                            .getOrDefault(emptyList())
+                    }
+                }.awaitAll().flatten()
+            }
+        } else {
+            emptyList()
+        }
+        val combined = (topComputerNodes + childrenPool).distinctBy { it.id }
+        UzbekSmartSearch.rankFilesHeuristically(query, combined).take(pageSize)
+    }
+
     suspend fun smartSearchDriveWithFolders(
         accessToken: String,
         query: String,
@@ -551,7 +837,7 @@ class GoogleWorkspaceApiClient(
     ): Pair<ByteArray, String> = withContext(Dispatchers.IO) {
         when {
             file.isFolder -> {
-                val children = listDriveFolderContents(accessToken, file.id, pageSize = 50)
+                val children = listDriveFolderContents(accessToken, file.effectiveId, pageSize = 50)
                 val summaryText = buildString {
                     appendLine("Papka nomi: ${file.name}")
                     appendLine("Ichidagi elementlar soni: ${children.size}")
@@ -570,19 +856,19 @@ class GoogleWorkspaceApiClient(
             }
             file.mimeType == "application/vnd.google-apps.document" ||
                 file.mimeType == "application/vnd.google-apps.presentation" -> {
-                val url = "https://www.googleapis.com/drive/v3/files/${file.id}/export?mimeType=text/plain"
+                val url = "https://www.googleapis.com/drive/v3/files/${file.effectiveId}/export?mimeType=text/plain"
                 executeGetBytes(url, accessToken) to "text/plain"
             }
             file.mimeType == "application/vnd.google-apps.spreadsheet" -> {
-                val url = "https://www.googleapis.com/drive/v3/files/${file.id}/export?mimeType=text/csv"
+                val url = "https://www.googleapis.com/drive/v3/files/${file.effectiveId}/export?mimeType=text/csv"
                 executeGetBytes(url, accessToken) to "text/csv"
             }
             file.mimeType == "application/vnd.google-apps.drawing" -> {
-                val url = "https://www.googleapis.com/drive/v3/files/${file.id}/export?mimeType=image/png"
+                val url = "https://www.googleapis.com/drive/v3/files/${file.effectiveId}/export?mimeType=image/png"
                 executeGetBytes(url, accessToken) to "image/png"
             }
             else -> {
-                val url = "https://www.googleapis.com/drive/v3/files/${file.id}?alt=media"
+                val url = "https://www.googleapis.com/drive/v3/files/${file.effectiveId}?alt=media"
                 executeGetBytes(url, accessToken) to file.mimeType
             }
         }
@@ -597,7 +883,7 @@ class GoogleWorkspaceApiClient(
         file: DriveFileItem,
     ): Triple<ByteArray, String, String> = withContext(Dispatchers.IO) {
         if (file.isFolder) {
-            val children = listDriveFolderContents(accessToken, file.id, pageSize = 25)
+            val children = listDriveFolderContents(accessToken, file.effectiveId, pageSize = 25)
                 .filterNot { it.isFolder }
                 .take(15)
             if (children.isEmpty()) {
@@ -730,6 +1016,78 @@ class GoogleWorkspaceApiClient(
         list
     }
 
+    suspend fun createCalendarEvent(
+        accessToken: String,
+        summary: String,
+        dateYyyyMmDd: String,
+        startTimeHhMm: String,
+        endTimeHhMm: String,
+        location: String? = null,
+        description: String? = null,
+    ): CalendarEventItem = withContext(Dispatchers.IO) {
+        val cleanSummary = summary.trim()
+        require(cleanSummary.isNotBlank()) { "Reja nomi bo'sh bo'lishi mumkin emas." }
+        val tz = TimeZone.getDefault()
+        val parser = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).apply {
+            isLenient = false
+            timeZone = tz
+        }
+        val startDate = runCatching { parser.parse("${dateYyyyMmDd.trim()} ${startTimeHhMm.trim()}") }.getOrNull()
+            ?: throw IllegalArgumentException("Sana yoki boshlanish vaqti noto'g'ri (Masalan: 2026-12-06 va 14:00).")
+        val endDate = runCatching { parser.parse("${dateYyyyMmDd.trim()} ${endTimeHhMm.trim()}") }.getOrNull()
+            ?: throw IllegalArgumentException("Tugash vaqti noto'g'ri (Masalan: 15:00).")
+        val finalEndDate = if (endDate.after(startDate)) {
+            endDate
+        } else {
+            Calendar.getInstance(tz).apply {
+                time = startDate
+                add(Calendar.HOUR_OF_DAY, 1)
+            }.time
+        }
+
+        val isoFormatter = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", Locale.US).apply {
+            timeZone = tz
+        }
+        val payload = JSONObject().apply {
+            put("summary", cleanSummary)
+            put(
+                "start",
+                JSONObject().apply {
+                    put("dateTime", isoFormatter.format(startDate))
+                    put("timeZone", tz.id)
+                }
+            )
+            put(
+                "end",
+                JSONObject().apply {
+                    put("dateTime", isoFormatter.format(finalEndDate))
+                    put("timeZone", tz.id)
+                }
+            )
+            if (!location.isNullOrBlank()) put("location", location.trim())
+            if (!description.isNullOrBlank()) put("description", description.trim())
+        }
+
+        val ev = JSONObject(
+            executePostJson(
+                url = "https://www.googleapis.com/calendar/v3/calendars/primary/events",
+                accessToken = accessToken,
+                jsonBody = payload,
+            )
+        )
+        val startObj = ev.optJSONObject("start")
+        val endObj = ev.optJSONObject("end")
+        CalendarEventItem(
+            id = ev.optString("id"),
+            summary = ev.optString("summary", cleanSummary),
+            description = ev.optString("description").takeIf { it.isNotBlank() },
+            location = ev.optString("location").takeIf { it.isNotBlank() },
+            startDisplay = formatIsoTime(startObj?.optString("dateTime").orEmpty()),
+            endDisplay = formatIsoTime(endObj?.optString("dateTime").orEmpty()),
+            allDay = false,
+        )
+    }
+
     private fun formatIsoTime(iso: String): String {
         if (iso.length >= 16 && iso.contains('T')) {
             val datePart = iso.substring(5, 10)
@@ -803,6 +1161,69 @@ class GoogleWorkspaceApiClient(
             }
         }
         contacts.distinctBy { "${it.displayName}|${it.email}|${it.phone}" }
+    }
+
+    suspend fun createContact(
+        accessToken: String,
+        givenName: String,
+        familyName: String? = null,
+        phone: String? = null,
+        email: String? = null,
+        organization: String? = null,
+    ): ContactItem = withContext(Dispatchers.IO) {
+        val cleanFirst = givenName.trim()
+        val cleanFamily = familyName?.trim().orEmpty()
+        require(cleanFirst.isNotBlank() || !email.isNullOrBlank() || !phone.isNullOrBlank()) {
+            "Kamida ism, telefon yoki email kiriting."
+        }
+        val payload = JSONObject().apply {
+            if (cleanFirst.isNotBlank() || cleanFamily.isNotBlank()) {
+                put(
+                    "names",
+                    JSONArray().put(
+                        JSONObject().apply {
+                            if (cleanFirst.isNotBlank()) put("givenName", cleanFirst)
+                            if (cleanFamily.isNotBlank()) put("familyName", cleanFamily)
+                        }
+                    )
+                )
+            }
+            if (!phone.isNullOrBlank()) {
+                put(
+                    "phoneNumbers",
+                    JSONArray().put(
+                        JSONObject().apply {
+                            put("value", phone.trim())
+                            put("type", "mobile")
+                        }
+                    )
+                )
+            }
+            if (!email.isNullOrBlank()) {
+                put(
+                    "emailAddresses",
+                    JSONArray().put(
+                        JSONObject().apply {
+                            put("value", email.trim())
+                            put("type", "home")
+                        }
+                    )
+                )
+            }
+            if (!organization.isNullOrBlank()) {
+                put(
+                    "organizations",
+                    JSONArray().put(
+                        JSONObject().apply {
+                            put("name", organization.trim())
+                        }
+                    )
+                )
+            }
+        }
+        val url = "https://people.googleapis.com/v1/people:createContact?personFields=names,emailAddresses,phoneNumbers,organizations,photos"
+        val person = JSONObject(executePostJson(url, accessToken, payload))
+        parsePerson(person)
     }
 
     private fun parsePerson(person: JSONObject): ContactItem {

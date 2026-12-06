@@ -20,9 +20,11 @@ object GoogleWorkspaceAuthManager {
 
     val WORKSPACE_SCOPES = listOf(
         Scope("https://www.googleapis.com/auth/gmail.readonly"),
-        Scope("https://www.googleapis.com/auth/drive.readonly"),
+        Scope("https://www.googleapis.com/auth/gmail.send"),
+        Scope("https://www.googleapis.com/auth/drive"),
         Scope("https://www.googleapis.com/auth/calendar.readonly"),
-        Scope("https://www.googleapis.com/auth/contacts.readonly"),
+        Scope("https://www.googleapis.com/auth/calendar.events"),
+        Scope("https://www.googleapis.com/auth/contacts"),
     )
 
     suspend fun requestAuthorization(context: Context): WorkspaceAuthResult {

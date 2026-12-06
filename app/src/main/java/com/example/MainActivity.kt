@@ -180,6 +180,11 @@ private fun AuthenticatedWorkspaceShell(firebaseUser: FirebaseUser) {
     val driveFilter by viewModel.driveFilter.collectAsStateWithLifecycle()
     val driveFolderPath by viewModel.driveFolderPath.collectAsStateWithLifecycle()
 
+    val computerFiles by viewModel.computerFiles.collectAsStateWithLifecycle()
+    val isComputerLoading by viewModel.isComputerLoading.collectAsStateWithLifecycle()
+    val computerError by viewModel.computerError.collectAsStateWithLifecycle()
+    val computerFolderPath by viewModel.computerFolderPath.collectAsStateWithLifecycle()
+
     val calendarEvents by viewModel.calendarEvents.collectAsStateWithLifecycle()
     val isCalendarLoading by viewModel.isCalendarLoading.collectAsStateWithLifecycle()
     val calendarError by viewModel.calendarError.collectAsStateWithLifecycle()
@@ -198,6 +203,8 @@ private fun AuthenticatedWorkspaceShell(firebaseUser: FirebaseUser) {
     val activeFileTransferId by viewModel.activeFileTransferId.collectAsStateWithLifecycle()
     val messageDriveFiles by viewModel.messageDriveFiles.collectAsStateWithLifecycle()
     val streamingDriveFiles by viewModel.streamingDriveFiles.collectAsStateWithLifecycle()
+    val emailReplyDraft by viewModel.emailReplyDraft.collectAsStateWithLifecycle()
+    val isWorkspaceWriteBusy by viewModel.isWorkspaceWriteBusy.collectAsStateWithLifecycle()
 
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
 
@@ -379,6 +386,10 @@ private fun AuthenticatedWorkspaceShell(firebaseUser: FirebaseUser) {
                             driveError = driveError,
                             driveFilter = driveFilter,
                             driveFolderPath = driveFolderPath,
+                            computerFiles = computerFiles,
+                            isComputerLoading = isComputerLoading,
+                            computerError = computerError,
+                            computerFolderPath = computerFolderPath,
                             calendarEvents = calendarEvents,
                             isCalendarLoading = isCalendarLoading,
                             calendarError = calendarError,
@@ -387,25 +398,46 @@ private fun AuthenticatedWorkspaceShell(firebaseUser: FirebaseUser) {
                             isContactsLoading = isContactsLoading,
                             contactsError = contactsError,
                             activeFileTransferId = activeFileTransferId,
+                            emailReplyDraft = emailReplyDraft,
+                            isWorkspaceWriteBusy = isWorkspaceWriteBusy,
                             onRequestWorkspaceConsent = { requestWorkspaceAuthorization() },
                             onSearchGmail = { viewModel.loadGmail(it) },
                             onEmailAiAction = { email, mode -> viewModel.runEmailAiAction(email, mode) },
+                            onEmailAiReply = { email -> viewModel.openEmailAiReply(email) },
+                            onUpdateEmailReplyDraft = { to, subj, body, instr ->
+                                viewModel.updateEmailReplyDraft(to, subj, body, instr)
+                            },
+                            onRegenerateEmailReply = { instr -> viewModel.regenerateEmailReply(instr) },
+                            onSendEmailReply = { viewModel.sendEmailReply() },
+                            onDismissEmailReply = { viewModel.dismissEmailReplyDialog() },
                             onSearchDrive = { q, filter -> viewModel.loadDrive(q, filter) },
                             onOpenDriveFolder = { folder -> viewModel.openDriveFolder(folder) },
                             onNavigateDriveBreadcrumb = { idx -> viewModel.navigateDriveBreadcrumb(idx) },
                             onNavigateDriveUp = { viewModel.navigateDriveUp() },
+                            onSearchComputer = { q -> viewModel.loadComputerFiles(q) },
+                            onOpenComputerFolder = { folder -> viewModel.openComputerFolder(folder) },
+                            onNavigateComputerBreadcrumb = { idx -> viewModel.navigateComputerBreadcrumb(idx) },
+                            onNavigateComputerUp = { viewModel.navigateComputerUp() },
                             onAnalyzeDriveFile = { file, prompt -> viewModel.analyzeDriveFile(file, prompt) },
                             onDownloadDriveFile = { file -> viewModel.downloadDriveFile(context, file) },
                             onShareDriveFile = { file -> viewModel.shareDriveFile(context, file) },
+                            onCreateDriveFolder = { folderName, inComp -> viewModel.createDriveFolder(folderName, inComp) },
+                            onUploadDriveFile = { uri, inComp -> viewModel.uploadDriveFile(context, uri, inComp) },
                             onVoiceUnavailable = { msg -> viewModel.showMessage(msg) },
                             onLoadCalendar = { viewModel.loadCalendar(it) },
                             onSummarizeCalendar = { viewModel.summarizeDailyCalendarPlan() },
+                            onCreateCalendarEvent = { summary, date, start, end, location, desc ->
+                                viewModel.createCalendarEvent(summary, date, start, end, location, desc)
+                            },
                             onSearchContacts = { viewModel.loadContacts(it) },
                             onAskAgentAboutContact = { contact ->
                                 selectedTab = 0
                                 viewModel.sendAgentMessage(
                                     "${contact.displayName} bilan bog'liq ma'lumotlarni va oxirgi xatlarni ko'rsat"
                                 )
+                            },
+                            onCreateContact = { first, last, phone, email, org ->
+                                viewModel.createContact(first, last, phone, email, org)
                             },
                         )
 

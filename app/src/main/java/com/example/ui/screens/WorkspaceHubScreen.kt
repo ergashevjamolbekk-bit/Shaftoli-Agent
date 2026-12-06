@@ -3,6 +3,8 @@ package com.example.ui.screens
 import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -28,10 +30,14 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.filled.Reply
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Business
 import androidx.compose.material.icons.filled.CalendarToday
+import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.Contacts
+import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Email
@@ -41,12 +47,14 @@ import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.OpenInNew
+import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.Phone
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Translate
+import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -56,6 +64,7 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -85,8 +94,13 @@ import com.example.model.CalendarEventItem
 import com.example.model.ContactItem
 import com.example.model.DriveFileItem
 import com.example.model.GmailMessageItem
+import com.example.ui.components.CreateCalendarEventDialog
+import com.example.ui.components.CreateContactDialog
+import com.example.ui.components.CreateDriveFolderDialog
+import com.example.ui.components.EmailAiReplyDialog
 import com.example.ui.components.rememberVoiceSearchLauncher
 import com.example.viewmodel.DriveFolderBreadcrumb
+import com.example.viewmodel.EmailReplyDraftState
 import com.example.viewmodel.WorkspaceErrorState
 
 @Composable
@@ -101,6 +115,10 @@ fun WorkspaceHubScreen(
     driveError: WorkspaceErrorState?,
     driveFilter: String,
     driveFolderPath: List<DriveFolderBreadcrumb>,
+    computerFiles: List<DriveFileItem>,
+    isComputerLoading: Boolean,
+    computerError: WorkspaceErrorState?,
+    computerFolderPath: List<DriveFolderBreadcrumb>,
     calendarEvents: List<CalendarEventItem>,
     isCalendarLoading: Boolean,
     calendarError: WorkspaceErrorState?,
@@ -109,25 +127,98 @@ fun WorkspaceHubScreen(
     isContactsLoading: Boolean,
     contactsError: WorkspaceErrorState?,
     activeFileTransferId: String?,
+    emailReplyDraft: EmailReplyDraftState,
+    isWorkspaceWriteBusy: Boolean,
     onRequestWorkspaceConsent: () -> Unit,
     onSearchGmail: (String) -> Unit,
     onEmailAiAction: (GmailMessageItem, String) -> Unit,
+    onEmailAiReply: (GmailMessageItem) -> Unit,
+    onUpdateEmailReplyDraft: (String?, String?, String?, String?) -> Unit,
+    onRegenerateEmailReply: (String) -> Unit,
+    onSendEmailReply: () -> Unit,
+    onDismissEmailReply: () -> Unit,
     onSearchDrive: (String, String) -> Unit,
     onOpenDriveFolder: (DriveFileItem) -> Unit,
     onNavigateDriveBreadcrumb: (Int) -> Unit,
     onNavigateDriveUp: () -> Boolean,
+    onSearchComputer: (String) -> Unit,
+    onOpenComputerFolder: (DriveFileItem) -> Unit,
+    onNavigateComputerBreadcrumb: (Int) -> Unit,
+    onNavigateComputerUp: () -> Boolean,
     onAnalyzeDriveFile: (DriveFileItem, String) -> Unit,
     onDownloadDriveFile: (DriveFileItem) -> Unit,
     onShareDriveFile: (DriveFileItem) -> Unit,
+    onCreateDriveFolder: (String, Boolean) -> Unit,
+    onUploadDriveFile: (Uri, Boolean) -> Unit,
     onVoiceUnavailable: (String) -> Unit,
     onLoadCalendar: (String) -> Unit,
     onSummarizeCalendar: () -> Unit,
+    onCreateCalendarEvent: (String, String, String, String, String?, String?) -> Unit,
     onSearchContacts: (String) -> Unit,
     onAskAgentAboutContact: (ContactItem) -> Unit,
+    onCreateContact: (String, String?, String?, String?, String?) -> Unit,
 ) {
     var selectedSection by rememberSaveable { mutableIntStateOf(0) }
     var filePromptTarget by remember { mutableStateOf<DriveFileItem?>(null) }
     var customFileQuestion by remember { mutableStateOf("") }
+    var showCreateFolderDialog by remember { mutableStateOf(false) }
+    var createFolderInComputer by remember { mutableStateOf(false) }
+    var uploadInComputer by remember { mutableStateOf(false) }
+    var showCreateEventDialog by remember { mutableStateOf(false) }
+    var showCreateContactDialog by remember { mutableStateOf(false) }
+
+    val driveUploadPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            onUploadDriveFile(uri, uploadInComputer)
+        }
+    }
+
+    EmailAiReplyDialog(
+        state = emailReplyDraft,
+        onDismiss = onDismissEmailReply,
+        onUpdateDraft = onUpdateEmailReplyDraft,
+        onRegenerate = onRegenerateEmailReply,
+        onSend = onSendEmailReply,
+        onRequestConsent = onRequestWorkspaceConsent,
+    )
+
+    if (showCreateFolderDialog) {
+        val currentFolderName = if (createFolderInComputer) {
+            computerFolderPath.lastOrNull()?.name
+        } else {
+            driveFolderPath.lastOrNull()?.name
+        }
+        CreateDriveFolderDialog(
+            currentFolderName = currentFolderName,
+            onDismiss = { showCreateFolderDialog = false },
+            onCreate = { folderName ->
+                showCreateFolderDialog = false
+                onCreateDriveFolder(folderName, createFolderInComputer)
+            },
+        )
+    }
+
+    if (showCreateEventDialog) {
+        CreateCalendarEventDialog(
+            onDismiss = { showCreateEventDialog = false },
+            onCreate = { summary, date, startTime, endTime, location, description ->
+                showCreateEventDialog = false
+                onCreateCalendarEvent(summary, date, startTime, endTime, location, description)
+            },
+        )
+    }
+
+    if (showCreateContactDialog) {
+        CreateContactDialog(
+            onDismiss = { showCreateContactDialog = false },
+            onCreate = { givenName, familyName, phone, email, organization ->
+                showCreateContactDialog = false
+                onCreateContact(givenName, familyName, phone, email, organization)
+            },
+        )
+    }
 
     if (filePromptTarget != null) {
         val target = filePromptTarget!!
@@ -188,6 +279,7 @@ fun WorkspaceHubScreen(
         val sections = listOf(
             "Gmail" to Icons.Default.Email,
             "Drive" to Icons.Default.FolderOpen,
+            "Kompyuter" to Icons.Default.Computer,
             "Rejalar" to Icons.Default.CalendarToday,
             "Kontaktlar" to Icons.Default.Contacts,
         )
@@ -229,11 +321,13 @@ fun WorkspaceHubScreen(
                     error = gmailError,
                     onSearch = onSearchGmail,
                     onEmailAction = onEmailAiAction,
+                    onEmailAiReply = onEmailAiReply,
                     onVoiceUnavailable = onVoiceUnavailable,
                 )
                 1 -> DriveSection(
                     files = driveFiles,
                     isLoading = isDriveLoading,
+                    isWriteBusy = isWorkspaceWriteBusy,
                     error = driveError,
                     activeFilter = driveFilter,
                     folderPath = driveFolderPath,
@@ -245,22 +339,58 @@ fun WorkspaceHubScreen(
                     onAnalyzeClick = { filePromptTarget = it },
                     onDownloadClick = onDownloadDriveFile,
                     onShareClick = onShareDriveFile,
+                    onCreateFolderClick = {
+                        createFolderInComputer = false
+                        showCreateFolderDialog = true
+                    },
+                    onUploadFileClick = {
+                        uploadInComputer = false
+                        driveUploadPicker.launch(arrayOf("*/*"))
+                    },
                     onVoiceUnavailable = onVoiceUnavailable,
                 )
-                2 -> CalendarSection(
+                2 -> ComputerSection(
+                    files = computerFiles,
+                    isLoading = isComputerLoading,
+                    isWriteBusy = isWorkspaceWriteBusy,
+                    error = computerError,
+                    folderPath = computerFolderPath,
+                    activeFileTransferId = activeFileTransferId,
+                    onSearch = onSearchComputer,
+                    onOpenFolder = onOpenComputerFolder,
+                    onNavigateBreadcrumb = onNavigateComputerBreadcrumb,
+                    onNavigateUp = onNavigateComputerUp,
+                    onAnalyzeClick = { filePromptTarget = it },
+                    onDownloadClick = onDownloadDriveFile,
+                    onShareClick = onShareDriveFile,
+                    onCreateFolderClick = {
+                        createFolderInComputer = true
+                        showCreateFolderDialog = true
+                    },
+                    onUploadFileClick = {
+                        uploadInComputer = true
+                        driveUploadPicker.launch(arrayOf("*/*"))
+                    },
+                    onVoiceUnavailable = onVoiceUnavailable,
+                )
+                3 -> CalendarSection(
                     events = calendarEvents,
                     isLoading = isCalendarLoading,
+                    isWriteBusy = isWorkspaceWriteBusy,
                     error = calendarError,
                     spanMode = calendarSpanMode,
                     onSelectSpan = onLoadCalendar,
                     onSummarize = onSummarizeCalendar,
+                    onAddEventClick = { showCreateEventDialog = true },
                 )
                 else -> ContactsSection(
                     contacts = contacts,
                     isLoading = isContactsLoading,
+                    isWriteBusy = isWorkspaceWriteBusy,
                     error = contactsError,
                     onSearch = onSearchContacts,
                     onAskAgent = onAskAgentAboutContact,
+                    onAddContactClick = { showCreateContactDialog = true },
                     onVoiceUnavailable = onVoiceUnavailable,
                 )
             }
@@ -392,6 +522,7 @@ private fun GmailSection(
     error: WorkspaceErrorState?,
     onSearch: (String) -> Unit,
     onEmailAction: (GmailMessageItem, String) -> Unit,
+    onEmailAiReply: (GmailMessageItem) -> Unit,
     onVoiceUnavailable: (String) -> Unit,
 ) {
     var query by rememberSaveable { mutableStateOf("") }
@@ -459,6 +590,15 @@ private fun GmailSection(
                                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
+                                Button(
+                                    onClick = { onEmailAiReply(email) },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                    modifier = Modifier.testTag("email_ai_reply_${email.id}"),
+                                ) {
+                                    Icon(Icons.AutoMirrored.Filled.Reply, null, Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("AI javob")
+                                }
                                 FilledTonalButton(
                                     onClick = { onEmailAction(email, "summarize") },
                                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
@@ -494,6 +634,7 @@ private fun GmailSection(
 private fun DriveSection(
     files: List<DriveFileItem>,
     isLoading: Boolean,
+    isWriteBusy: Boolean,
     error: WorkspaceErrorState?,
     activeFilter: String,
     folderPath: List<DriveFolderBreadcrumb>,
@@ -505,6 +646,8 @@ private fun DriveSection(
     onAnalyzeClick: (DriveFileItem) -> Unit,
     onDownloadClick: (DriveFileItem) -> Unit,
     onShareClick: (DriveFileItem) -> Unit,
+    onCreateFolderClick: () -> Unit,
+    onUploadFileClick: () -> Unit,
     onVoiceUnavailable: (String) -> Unit,
 ) {
     var query by rememberSaveable { mutableStateOf("") }
@@ -546,6 +689,38 @@ private fun DriveSection(
                     modifier = Modifier.testTag("drive_filter_$key"),
                 )
             }
+        }
+        Spacer(Modifier.height(6.dp))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            FilledTonalButton(
+                onClick = onCreateFolderClick,
+                enabled = !isWriteBusy,
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                modifier = Modifier.testTag("create_drive_folder_button"),
+            ) {
+                Icon(Icons.Default.CreateNewFolder, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Yangi papka")
+            }
+            Button(
+                onClick = onUploadFileClick,
+                enabled = !isWriteBusy,
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                modifier = Modifier.testTag("upload_drive_file_button"),
+            ) {
+                Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Fayl yuklash")
+            }
+        }
+        if (isWriteBusy) {
+            Spacer(Modifier.height(6.dp))
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
         }
         if (folderPath.isNotEmpty() && query.isBlank()) {
             Spacer(Modifier.height(8.dp))
@@ -771,37 +946,409 @@ private fun DriveSection(
 }
 
 @Composable
+private fun ComputerSection(
+    files: List<DriveFileItem>,
+    isLoading: Boolean,
+    isWriteBusy: Boolean,
+    error: WorkspaceErrorState?,
+    folderPath: List<DriveFolderBreadcrumb>,
+    activeFileTransferId: String?,
+    onSearch: (String) -> Unit,
+    onOpenFolder: (DriveFileItem) -> Unit,
+    onNavigateBreadcrumb: (Int) -> Unit,
+    onNavigateUp: () -> Boolean,
+    onAnalyzeClick: (DriveFileItem) -> Unit,
+    onDownloadClick: (DriveFileItem) -> Unit,
+    onShareClick: (DriveFileItem) -> Unit,
+    onCreateFolderClick: () -> Unit,
+    onUploadFileClick: () -> Unit,
+    onVoiceUnavailable: (String) -> Unit,
+) {
+    var query by rememberSaveable { mutableStateOf("") }
+    val context = LocalContext.current
+
+    BackHandler(enabled = folderPath.isNotEmpty() && query.isBlank()) {
+        onNavigateUp()
+    }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        SearchRow(
+            query = query,
+            onQueryChange = { query = it },
+            placeholder = "Kompyuter fayllaridan qidirish...",
+            onSubmit = { onSearch(query) },
+            onRefresh = { onSearch(query) },
+            onVoiceQuery = { spoken ->
+                query = spoken
+                onSearch(spoken)
+            },
+            onVoiceUnavailable = onVoiceUnavailable,
+            testTag = "computer_search_input",
+        )
+        if (folderPath.isNotEmpty() && query.isBlank()) {
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                FilledTonalButton(
+                    onClick = onCreateFolderClick,
+                    enabled = !isWriteBusy,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    modifier = Modifier.testTag("create_computer_folder_button"),
+                ) {
+                    Icon(Icons.Default.CreateNewFolder, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Yangi papka")
+                }
+                Button(
+                    onClick = onUploadFileClick,
+                    enabled = !isWriteBusy,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    modifier = Modifier.testTag("upload_computer_file_button"),
+                ) {
+                    Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Fayl yuklash")
+                }
+            }
+            if (isWriteBusy) {
+                Spacer(Modifier.height(6.dp))
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+            Spacer(Modifier.height(8.dp))
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    IconButton(
+                        onClick = { onNavigateUp() },
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("computer_folder_back_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Orqaga",
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .horizontalScroll(rememberScrollState()),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        TextButton(
+                            onClick = { onNavigateBreadcrumb(-1) },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        ) {
+                            Text("Kompyuter", style = MaterialTheme.typography.labelLarge)
+                        }
+                        folderPath.forEachIndexed { idx, crumb ->
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            TextButton(
+                                onClick = { onNavigateBreadcrumb(idx) },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            ) {
+                                Text(
+                                    text = crumb.name,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = if (idx == folderPath.lastIndex) FontWeight.Bold else FontWeight.Normal,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+
+        if (isLoading) {
+            Box(Modifier.fillMaxSize()) {
+                CircularProgressIndicator(Modifier.align(Alignment.Center))
+            }
+        } else if (error != null) {
+            ErrorStateCard(error) { onSearch(query) }
+        } else if (files.isEmpty()) {
+            if (folderPath.isEmpty() && query.isBlank()) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+                    shape = RoundedCornerShape(18.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(modifier = Modifier.padding(18.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Default.Computer,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(28.dp),
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                text = "Ulangan kompyuter topilmadi",
+                                style = MaterialTheme.typography.titleMedium,
+                            )
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = "1. Kompyuteringizga \"Google Drive for desktop\" o'rnatib, kerakli papkalarni sinxronlang.\n2. Agar kompyuteringiz Drive'ning \"Kompyuterlar (Computers)\" bo'limida ko'rinsa-yu bu yerda chiqmasa, drive.google.com saytida kompyuter papkasi ustiga o'ng tugma bosib \"Drive'ga yorliq qo'shish\" (Add shortcut to Drive) qiling — shundan keyin barcha papka va fayllaringiz shu menyuda chiqadi.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.height(12.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = {
+                                    runCatching {
+                                        context.startActivity(
+                                            Intent(Intent.ACTION_VIEW, Uri.parse("https://drive.google.com/drive/computers"))
+                                        )
+                                    }
+                                },
+                                modifier = Modifier.testTag("open_drive_computers_web_button"),
+                            ) {
+                                Icon(Icons.Default.OpenInNew, null, Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Drive Kompyuterlar")
+                            }
+                            OutlinedButton(
+                                onClick = { onSearch("") },
+                                modifier = Modifier.testTag("refresh_computer_files_button"),
+                            ) {
+                                Icon(Icons.Default.Refresh, null, Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Tekshirish")
+                            }
+                        }
+                    }
+                }
+            } else {
+                EmptyStateCard(
+                    title = if (folderPath.isNotEmpty() && query.isBlank()) "Kompyuter papkasi bo'sh" else "Kompyuterdan fayl topilmadi",
+                    subtitle = "Boshqa kalit so'z kiriting yoki yangilab ko'ring.",
+                )
+            }
+        } else {
+            LazyColumn(
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                contentPadding = PaddingValues(bottom = 16.dp),
+            ) {
+                items(files, key = { it.id }) { file ->
+                    val isTransferring = activeFileTransferId == file.id
+                    val isComputerRoot = folderPath.isEmpty() && query.isBlank() && file.isFolder
+                    val icon = when {
+                        isComputerRoot -> Icons.Default.Computer
+                        file.isFolder -> Icons.Default.Folder
+                        file.isImage -> Icons.Default.Image
+                        file.isPdf -> Icons.Default.PictureAsPdf
+                        else -> Icons.Default.Description
+                    }
+                    val cardModifier = if (file.isFolder) {
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                query = ""
+                                onOpenFolder(file)
+                            }
+                    } else {
+                        Modifier.fillMaxWidth()
+                    }
+                    Card(
+                        modifier = cardModifier,
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceContainer
+                        ),
+                        shape = RoundedCornerShape(18.dp),
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(14.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = if (file.isFolder) {
+                                        MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.8f)
+                                    } else {
+                                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f)
+                                    },
+                                    modifier = Modifier.size(46.dp),
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = icon,
+                                            contentDescription = null,
+                                            tint = if (file.isFolder) {
+                                                MaterialTheme.colorScheme.tertiary
+                                            } else {
+                                                MaterialTheme.colorScheme.primary
+                                            },
+                                        )
+                                    }
+                                }
+                                Spacer(Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = file.name,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    val subtitleText = when {
+                                        isComputerRoot -> "Ulangan kompyuter / sinxron papka • Ochish"
+                                        file.isFolder -> "Kompyuter papkasi • Ochish uchun bosing"
+                                        else -> {
+                                            val sizeKb = if (file.sizeBytes > 0) "${file.sizeBytes / 1024} KB • " else ""
+                                            "$sizeKb${file.mimeType.substringAfterLast('/')}"
+                                        }
+                                    }
+                                    Text(
+                                        text = subtitleText,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                if (isTransferring) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(22.dp),
+                                        strokeWidth = 2.dp,
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(10.dp))
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                if (file.isFolder) {
+                                    Button(
+                                        onClick = {
+                                            query = ""
+                                            onOpenFolder(file)
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                        modifier = Modifier.testTag("open_computer_folder_${file.id}"),
+                                    ) {
+                                        Icon(Icons.Default.FolderOpen, null, Modifier.size(16.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Ochish")
+                                    }
+                                }
+                                FilledTonalButton(
+                                    onClick = { onAnalyzeClick(file) },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                ) {
+                                    Icon(Icons.Default.AutoAwesome, null, Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Tahlil")
+                                }
+                                OutlinedButton(
+                                    onClick = { if (!isTransferring) onDownloadClick(file) },
+                                    enabled = !isTransferring,
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                ) {
+                                    Icon(Icons.Default.Download, null, Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Yuklash")
+                                }
+                                OutlinedButton(
+                                    onClick = { if (!isTransferring) onShareClick(file) },
+                                    enabled = !isTransferring,
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                ) {
+                                    Icon(Icons.Default.Share, null, Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Ulashish")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun CalendarSection(
     events: List<CalendarEventItem>,
     isLoading: Boolean,
+    isWriteBusy: Boolean,
     error: WorkspaceErrorState?,
     spanMode: String,
     onSelectSpan: (String) -> Unit,
     onSummarize: () -> Unit,
+    onAddEventClick: () -> Unit,
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf("today" to "Bugun", "tomorrow" to "Ertaga", "week" to "Hafta").forEach { (key, label) ->
-                    FilterChip(
-                        selected = spanMode == key,
-                        onClick = { onSelectSpan(key) },
-                        label = { Text(label) },
-                    )
-                }
+            listOf("today" to "Bugun", "tomorrow" to "Ertaga", "week" to "Hafta").forEach { (key, label) ->
+                FilterChip(
+                    selected = spanMode == key,
+                    onClick = { onSelectSpan(key) },
+                    label = { Text(label) },
+                )
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Button(
+                onClick = onAddEventClick,
+                enabled = !isWriteBusy,
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                modifier = Modifier.testTag("add_calendar_event_button"),
+            ) {
+                Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Yangi reja")
             }
             FilledTonalButton(
                 onClick = onSummarize,
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
             ) {
                 Icon(Icons.Default.AutoAwesome, null, Modifier.size(16.dp))
                 Spacer(Modifier.width(6.dp))
                 Text("AI Reja")
             }
+        }
+        if (isWriteBusy) {
+            Spacer(Modifier.height(6.dp))
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
         }
         Spacer(Modifier.height(10.dp))
 
@@ -879,9 +1426,11 @@ private fun CalendarSection(
 private fun ContactsSection(
     contacts: List<ContactItem>,
     isLoading: Boolean,
+    isWriteBusy: Boolean,
     error: WorkspaceErrorState?,
     onSearch: (String) -> Unit,
     onAskAgent: (ContactItem) -> Unit,
+    onAddContactClick: () -> Unit,
     onVoiceUnavailable: (String) -> Unit,
 ) {
     var query by rememberSaveable { mutableStateOf("") }
@@ -899,6 +1448,32 @@ private fun ContactsSection(
             onVoiceUnavailable = onVoiceUnavailable,
             testTag = "contacts_search_input",
         )
+        Spacer(Modifier.height(8.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "Kontaktlar (${contacts.size})",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Button(
+                onClick = onAddContactClick,
+                enabled = !isWriteBusy,
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                modifier = Modifier.testTag("add_contact_button"),
+            ) {
+                Icon(Icons.Default.PersonAdd, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Yangi kontakt")
+            }
+        }
+        if (isWriteBusy) {
+            Spacer(Modifier.height(6.dp))
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+        }
         Spacer(Modifier.height(10.dp))
 
         if (isLoading) {

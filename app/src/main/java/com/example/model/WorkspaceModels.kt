@@ -60,6 +60,7 @@ data class GmailMessageItem(
     val date: String,
     val snippet: String,
     val body: String,
+    val messageIdHeader: String? = null,
 )
 
 data class DriveFileItem(
@@ -71,8 +72,16 @@ data class DriveFileItem(
     val webViewLink: String?,
     val thumbnailLink: String?,
     val parents: List<String> = emptyList(),
+    val shortcutTargetId: String? = null,
+    val shortcutTargetMimeType: String? = null,
 ) {
-    val isFolder: Boolean get() = mimeType == "application/vnd.google-apps.folder"
+    val isShortcutFolder: Boolean
+        get() = mimeType == "application/vnd.google-apps.shortcut" &&
+            shortcutTargetMimeType == "application/vnd.google-apps.folder" &&
+            !shortcutTargetId.isNullOrBlank()
+    val isFolder: Boolean
+        get() = mimeType == "application/vnd.google-apps.folder" || isShortcutFolder
+    val effectiveId: String get() = shortcutTargetId?.takeIf { it.isNotBlank() } ?: id
     val isImage: Boolean get() = mimeType.startsWith("image/")
     val isPdf: Boolean get() = mimeType == "application/pdf"
     val isGoogleDoc: Boolean get() = mimeType.startsWith("application/vnd.google-apps.")
