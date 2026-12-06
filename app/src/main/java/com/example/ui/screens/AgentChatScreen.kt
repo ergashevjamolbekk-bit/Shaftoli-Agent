@@ -47,6 +47,7 @@ import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.PictureAsPdf
@@ -93,6 +94,7 @@ import coil.compose.AsyncImage
 import com.example.R
 import com.example.model.ChatMessage
 import com.example.model.DriveFileItem
+import com.example.ui.components.CreatorContactMenuSheet
 import com.example.ui.components.rememberVoiceSearchLauncher
 import com.example.viewmodel.FirestoreState
 import com.example.viewmodel.WorkspaceErrorState
@@ -126,6 +128,7 @@ fun AgentChatScreen(
     val context = LocalContext.current
     var inputText by rememberSaveable { mutableStateOf("") }
     var showDrivePicker by remember { mutableStateOf(false) }
+    var showCreatorMenu by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
 
     val launchVoicePrompt = rememberVoiceSearchLauncher(
@@ -148,6 +151,11 @@ fun AgentChatScreen(
             listState.animateScrollToItem(total - 1)
         }
     }
+
+    CreatorContactMenuSheet(
+        visible = showCreatorMenu,
+        onDismiss = { showCreatorMenu = false },
+    )
 
     if (showDrivePicker) {
         BackHandler { showDrivePicker = false }
@@ -296,17 +304,31 @@ fun AgentChatScreen(
                 }
             }
 
-            if (messages.isNotEmpty()) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (messages.isNotEmpty()) {
+                    IconButton(
+                        onClick = onClearChat,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("clear_chat_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.DeleteSweep,
+                            contentDescription = "Suhbatni tozalash",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
                 IconButton(
-                    onClick = onClearChat,
+                    onClick = { showCreatorMenu = true },
                     modifier = Modifier
                         .minimumInteractiveComponentSize()
-                        .testTag("clear_chat_button"),
+                        .testTag("creator_menu_button"),
                 ) {
                     Icon(
-                        imageVector = Icons.Default.DeleteSweep,
-                        contentDescription = "Suhbatni tozalash",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        imageVector = Icons.Default.Menu,
+                        contentDescription = "Aloqa menyusi",
+                        tint = MaterialTheme.colorScheme.primary,
                     )
                 }
             }

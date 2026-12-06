@@ -27,6 +27,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.Air
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.ContactPhone
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.LocationCity
 import androidx.compose.material.icons.filled.MyLocation
@@ -67,6 +68,7 @@ import coil.compose.AsyncImage
 import com.example.model.UserProfile
 import com.example.model.WeatherInfo
 import com.example.model.WorkspaceNote
+import com.example.ui.components.CreatorContactMenuSheet
 import com.example.viewmodel.FirestoreState
 import com.google.android.gms.location.LocationServices
 import com.google.firebase.auth.FirebaseUser
@@ -93,10 +95,16 @@ fun WeatherAndProfileScreen(
     val notes = (notesState as? FirestoreState.Success)?.data.orEmpty()
 
     var showCityDialog by remember { mutableStateOf(false) }
+    var showCreatorMenu by remember { mutableStateOf(false) }
     var cityInput by remember(profile?.preferredCity) {
         mutableStateOf(profile?.preferredCity ?: "Tashkent")
     }
     var locationDeniedNote by remember { mutableStateOf<String?>(null) }
+
+    CreatorContactMenuSheet(
+        visible = showCreatorMenu,
+        onDismiss = { showCreatorMenu = false },
+    )
 
     val fusedLocationClient = remember {
         LocationServices.getFusedLocationProviderClient(context)
@@ -427,6 +435,18 @@ fun WeatherAndProfileScreen(
                             Spacer(Modifier.width(6.dp))
                             Text("Chiqish")
                         }
+                    }
+
+                    Spacer(Modifier.height(10.dp))
+                    FilledTonalButton(
+                        onClick = { showCreatorMenu = true },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("profile_creator_menu_button"),
+                    ) {
+                        Icon(Icons.Default.ContactPhone, null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Muallif bilan aloqa (Menyu)")
                     }
                 }
             }
