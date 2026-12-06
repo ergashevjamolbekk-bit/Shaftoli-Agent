@@ -70,6 +70,7 @@ data class DriveFileItem(
     val modifiedTime: String,
     val webViewLink: String?,
     val thumbnailLink: String?,
+    val parents: List<String> = emptyList(),
 ) {
     val isFolder: Boolean get() = mimeType == "application/vnd.google-apps.folder"
     val isImage: Boolean get() = mimeType.startsWith("image/")
@@ -86,7 +87,8 @@ object DriveFileJsonCodec {
 
     fun encodeList(files: List<DriveFileItem>): String? {
         if (files.isEmpty()) return null
-        val capped = files.take(5)
+        val capped = files.take(15)
+        val includeThumbs = capped.size <= 6
         val arr = JSONArray()
         for (file in capped) {
             val obj = JSONObject().apply {
@@ -95,7 +97,7 @@ object DriveFileJsonCodec {
                 put("mimeType", file.mimeType.take(140))
                 put("sizeBytes", file.sizeBytes)
                 put("modifiedTime", file.modifiedTime.take(64))
-                if (!file.thumbnailLink.isNullOrBlank() && file.thumbnailLink.length <= 400) {
+                if (includeThumbs && !file.thumbnailLink.isNullOrBlank() && file.thumbnailLink.length <= 350) {
                     put("thumbnailLink", file.thumbnailLink)
                 }
             }

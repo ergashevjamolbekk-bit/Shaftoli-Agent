@@ -6,12 +6,47 @@ import java.util.Locale
 object UzbekSmartSearch {
 
     private val STOP_WORDS = setOf(
-        "fayl", "faylni", "fayllar", "fayllarni", "papka", "papkani", "papkalar", "papkalarni",
-        "jild", "jildni", "hujjat", "hujjatni", "rasm", "rasmni",
-        "top", "topib", "ber", "qidir", "izla", "ko'rsat", "korsat", "och", "tahlil", "qil",
-        "drive", "driveda", "drivedagi", "google", "menga", "mening", "file", "files", "folder",
-        "folders", "find", "search", "show", "please", "iltimos", "va", "yoki", "haqida",
-        "bilan", "bln", "найди", "файл", "папка", "папку", "документ", "покажи", "в"
+        "fayl", "faylni", "fayli", "faylini", "fayllar", "fayllarni", "fayllari", "fayllarini",
+        "papka", "papkani", "papkasi", "papkasini", "papkadagi", "papkasidagi", "papkasidan", "papkadan",
+        "papaka", "papakani", "papakasi", "papakasini", "papakadagi", "papakasidagi", "papakasidan", "papakadan",
+        "ichidagi", "ichdagi", "ichida", "ichidan", "ichi", "ichini",
+        "jild", "jildni", "jildi", "jildidagi", "hujjat", "hujjatni", "hujjatlar", "hujjatlarni", "rasm", "rasmni",
+        "fan", "fani", "fanidan", "fandan", "fanning", "fanini", "fanga", "fanlar", "fanlarim",
+        "hamma", "barcha", "hammasi", "hammasini", "bor", "borini", "shu", "usha", "osha", "ushbu",
+        "top", "topib", "ber", "bering", "qidir", "izla", "ko'rsat", "korsat", "korsating", "chiqar",
+        "yubor", "yubir", "yuboring", "yuborib", "tashla", "tashlab", "jonat", "jonating", "chatga",
+        "ulash", "yukla", "yuklab", "ol", "kerak", "och", "ochib", "tahlil", "qil", "qilib",
+        "drive", "driveda", "drivedagi", "drayv", "drayvdagi", "google", "menga", "mening",
+        "file", "files", "folder", "folders", "find", "search", "show", "send", "please", "iltimos",
+        "va", "yoki", "haqida", "bilan", "bln", "dan", "dagi", "ning", "ni", "ga", "da",
+        "найди", "файл", "файлы", "папка", "папку", "папки", "документ", "покажи", "отправь", "в"
+    )
+
+    private val FOLDER_CONTENTS_CUES = listOf(
+        "ichidagi", "ichdagi", "ichida", "ichidan",
+        "papkadagi", "papkasidagi", "papakadagi", "papakasidagi",
+        "hamma fayl", "barcha fayl", "hammasi", "fayllarni yubor", "fayllarni yubir",
+        "fayllarini yubor", "fayllarini yubir", "fayllarni tashla", "fayllarni ber",
+        "fayllarni ko'rsat", "fayllarni korsat", "papkasi", "papakasi"
+    )
+
+    private val UZBEK_CASE_SUFFIXES = listOf(
+        "sidagi", "sidan", "sini", "lari", "lar", "dagi", "ning", "dan", "ini", "ni", "ga", "da", "si"
+    )
+
+    private val GENERIC_PLURAL_CONTENT_WORDS = setOf(
+        "mavzular", "mavzulari", "mavzularni", "mavzularini",
+        "darslar", "darslari", "darslarni", "darslarini",
+        "maruzalar", "maruzalari", "maruzalarni", "leksiyalar", "leksiyalarni",
+        "materiallar", "materiallari", "materiallarni", "narsalar", "narsalarni"
+    )
+
+    data class FolderQuerySplit(
+        val folder: DriveFileItem,
+        val remainingTopicTokens: List<String>,
+        val remainingTopicQuery: String,
+        val folderScore: Int,
+        val wantsAllContents: Boolean,
     )
 
     private val NUMBER_SYNONYMS: Map<String, List<String>> = mapOf(
@@ -90,8 +125,92 @@ object UzbekSmartSearch {
         val rawTokens = normalizeToLatin(query)
             .split(' ')
             .filter { it.isNotBlank() }
-        val filtered = rawTokens.filter { it !in STOP_WORDS }
-        return if (filtered.isNotEmpty()) filtered else rawTokens
+        return rawTokens.filter { it !in STOP_WORDS }
+    }
+
+    fun hasExplicitFolderContentsIntent(query: String): Boolean {
+        val norm = normalizeToLatin(query)
+        return FOLDER_CONTENTS_CUES.any { cue -> normalizeToLatin(cue) in norm }
+    }
+
+    fun matchBestFolderAndRemainingTopic(
+        query: String,
+        folders: List<DriveFileItem>,
+    ): FolderQuerySplit? {
+        if (folders.isEmpty()) return null
+        val queryTokens = extractMeaningfulTokens(query)
+        if (queryTokens.isEmpty()) return null
+
+        var bestSplit: FolderQuerySplit? = null
+
+        for (folder in folders) {
+            val folderNorm = normalizeToLatin(folder.name)
+            val folderTokens = folderNorm.split(' ').filter { it.isNotBlank() }
+            if (folderTokens.isEmpty()) continue
+
+            val usedQueryIndices = mutableSetOf<Int>()
+            var totalScore = 0
+            var matchedFolderTokens = 0
+
+            // Greedily assign best matching query token for each folder token
+            for (fTok in folderTokens) {
+                var bestIdx = -1
+                var bestTokScore = 0
+                for ((idx, qTok) in queryTokens.withIndex()) {
+                    if (idx in usedQueryIndices) continue
+                    val tokScore = scoreTokenPair(qTok, fTok)
+                    if (tokScore > bestTokScore) {
+                        bestTokScore = tokScore
+                        bestIdx = idx
+                    }
+                }
+                if (bestIdx >= 0 && bestTokScore >= 28) {
+                    usedQueryIndices.add(bestIdx)
+                    matchedFolderTokens++
+                    totalScore += bestTokScore
+                }
+            }
+
+            if (matchedFolderTokens == 0) continue
+
+            val nonNumericFolderTokens = folderTokens.count { it.any { ch -> ch.isLetter() } }.coerceAtLeast(1)
+            val coverage = matchedFolderTokens.toDouble() / nonNumericFolderTokens.toDouble()
+            if (coverage >= 0.99 && folderTokens.size > 1) {
+                totalScore += 70
+            } else if (coverage >= 0.5 && matchedFolderTokens >= 1) {
+                totalScore += 20
+            }
+
+            // Phrase bonus when multi-word folder name appears sequentially in query
+            if (folderTokens.size > 1 && folderNorm in queryTokens.joinToString(" ")) {
+                totalScore += 90
+            }
+
+            val minRequiredScore = if (folderTokens.size == 1) 42 else 55
+            if (totalScore < minRequiredScore) continue
+
+            val remaining = queryTokens.filterIndexed { idx, _ -> idx !in usedQueryIndices }
+            val genericOnly = remaining.isNotEmpty() && remaining.all { it in GENERIC_PLURAL_CONTENT_WORDS }
+            val wantsAll = remaining.isEmpty() || (genericOnly && hasExplicitFolderContentsIntent(query))
+
+            val candidate = FolderQuerySplit(
+                folder = folder,
+                remainingTopicTokens = if (wantsAll) emptyList() else remaining,
+                remainingTopicQuery = if (wantsAll) "" else remaining.joinToString(" "),
+                folderScore = totalScore,
+                wantsAllContents = wantsAll,
+            )
+
+            if (bestSplit == null ||
+                candidate.folderScore > bestSplit.folderScore ||
+                (candidate.folderScore == bestSplit.folderScore &&
+                    candidate.remainingTopicTokens.size < bestSplit.remainingTopicTokens.size)
+            ) {
+                bestSplit = candidate
+            }
+        }
+
+        return bestSplit
     }
 
     /**
@@ -114,6 +233,12 @@ object UzbekSmartSearch {
             }
             if (norm.length >= 2 || norm.all { it.isDigit() }) {
                 terms.add(norm)
+                val stem = stripUzbekSuffix(norm)
+                if (stem != norm && stem.length >= 3) {
+                    terms.add(stem)
+                    val cyrStem = latinWordToCyrillic(stem)
+                    if (cyrStem.isNotBlank()) terms.add(cyrStem)
+                }
                 val cyr = latinWordToCyrillic(norm)
                 if (cyr.isNotBlank() && cyr != norm) {
                     terms.add(cyr)
@@ -162,20 +287,9 @@ object UzbekSmartSearch {
         var matchedTokens = 0
 
         for (qTok in tokens) {
-            val qVariants = buildTokenVariants(qTok)
             var bestForTok = 0
-
             for (nTok in nameTokens) {
-                for (variant in qVariants) {
-                    when {
-                        nTok == variant -> bestForTok = maxOf(bestForTok, 55)
-                        nTok.startsWith(variant) || variant.startsWith(nTok) -> bestForTok = maxOf(bestForTok, 42)
-                        variant.length >= 2 && variant in nTok -> bestForTok = maxOf(bestForTok, 36)
-                        variant.length >= 4 && nTok.length >= 4 && levenshtein(variant, nTok) <= 2 -> {
-                            bestForTok = maxOf(bestForTok, 28)
-                        }
-                    }
-                }
+                bestForTok = maxOf(bestForTok, scoreTokenPair(qTok, nTok))
             }
 
             if (bestForTok == 0 && qTok.length >= 2 && qTok in compactName) {
@@ -198,19 +312,58 @@ object UzbekSmartSearch {
     fun rankFilesHeuristically(query: String, files: List<DriveFileItem>): List<DriveFileItem> {
         if (query.isBlank()) return files
         val scored = files.map { it to scoreDriveFile(query, it) }
-        val positive = scored.filter { it.second > 0 }.sortedByDescending { it.second }.map { it.first }
-        return positive
+        return scored.filter { it.second > 0 }.sortedByDescending { it.second }.map { it.first }
+    }
+
+    private fun scoreTokenPair(queryToken: String, targetToken: String): Int {
+        val qVariants = buildTokenVariants(queryToken)
+        val tVariants = buildTokenVariants(targetToken)
+        var best = 0
+        for (qv in qVariants) {
+            for (tv in tVariants) {
+                val maxEdit = when {
+                    qv.length >= 7 && tv.length >= 7 -> 2
+                    qv.length >= 4 && tv.length >= 4 -> 1
+                    else -> 0
+                }
+                val candidate = when {
+                    tv == qv -> 55
+                    tv.startsWith(qv) || qv.startsWith(tv) -> 42
+                    qv.length >= 3 && qv in tv -> 36
+                    maxEdit > 0 && levenshtein(qv, tv) <= maxEdit -> 32
+                    else -> 0
+                }
+                if (candidate > best) best = candidate
+            }
+        }
+        return best
+    }
+
+    private fun stripUzbekSuffix(token: String): String {
+        for (suffix in UZBEK_CASE_SUFFIXES) {
+            if (token.endsWith(suffix) && token.length - suffix.length >= 4) {
+                return token.removeSuffix(suffix)
+            }
+        }
+        return token
     }
 
     private fun buildTokenVariants(token: String): List<String> {
         val out = linkedSetOf(token)
+        for (suffix in UZBEK_CASE_SUFFIXES) {
+            if (token.endsWith(suffix) && token.length - suffix.length >= 4) {
+                out.add(token.removeSuffix(suffix))
+            }
+        }
         NUMBER_SYNONYMS[token]?.forEach { out.add(it) }
         NUMBER_SYNONYMS.forEach { (digit, words) ->
             if (token in words) out.add(digit)
         }
         // Common Uzbek/Russian stem & spelling tolerances (x<->h, q<->k)
-        if ('h' in token) out.add(token.replace('h', 'x'))
-        if ('x' in token) out.add(token.replace('x', 'h'))
+        for (base in out.toList()) {
+            if ('h' in base) out.add(base.replace('h', 'x'))
+            if ('x' in base) out.add(base.replace('x', 'h'))
+        }
         return out.toList()
     }
 

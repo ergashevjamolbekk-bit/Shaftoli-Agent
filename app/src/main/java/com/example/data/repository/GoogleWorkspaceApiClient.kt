@@ -10,6 +10,7 @@ import com.example.model.DriveFileItem
 import com.example.model.GmailMessageItem
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -34,6 +35,13 @@ class WorkspaceApiDisabledException(
     message: String,
 ) : IOException(message)
 
+data class DriveFolderSearchResult(
+    val matchedFolder: DriveFileItem?,
+    val folderChildren: List<DriveFileItem>,
+    val matchedItems: List<DriveFileItem>,
+    val wantsAllFolderContents: Boolean,
+)
+
 class GoogleWorkspaceApiClient(
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -44,8 +52,18 @@ class GoogleWorkspaceApiClient(
         private const val TAG = "WorkspaceApiClient"
         private const val MAX_INLINE_BYTES = 15 * 1024 * 1024 // Keep safely under Gemini 20MB limit
         private const val MAX_LOCAL_FILE_BYTES = 35 * 1024 * 1024
+        private const val FOLDER_CACHE_TTL_MS = 90_000L
         private val ACTIVATION_URL_REGEX = Regex("https://console\\.developers\\.google\\.com/apis/api/[^\\s\"']+")
     }
+
+    @Volatile
+    private var cachedFolders: List<DriveFileItem> = emptyList()
+
+    @Volatile
+    private var cachedFoldersTokenHash: Int = 0
+
+    @Volatile
+    private var cachedFoldersAtMs: Long = 0L
 
     private fun executeGet(url: String, accessToken: String): String {
         val request = Request.Builder()
@@ -276,9 +294,9 @@ class GoogleWorkspaceApiClient(
             .toHttpUrl()
             .newBuilder()
             .addQueryParameter("q", qParam)
-            .addQueryParameter("pageSize", pageSize.coerceIn(1, 100).toString())
+            .addQueryParameter("pageSize", pageSize.coerceIn(1, 200).toString())
             .addQueryParameter("orderBy", "modifiedTime desc")
-            .addQueryParameter("fields", "files(id,name,mimeType,size,modifiedTime,webViewLink,thumbnailLink)")
+            .addQueryParameter("fields", "files(id,name,mimeType,size,modifiedTime,webViewLink,thumbnailLink,parents)")
             .build()
             .toString()
 
@@ -287,6 +305,12 @@ class GoogleWorkspaceApiClient(
         val list = mutableListOf<DriveFileItem>()
         for (i in 0 until files.length()) {
             val f = files.getJSONObject(i)
+            val parentsJson = f.optJSONArray("parents")
+            val parents = if (parentsJson != null) {
+                List(parentsJson.length()) { idx -> parentsJson.optString(idx) }.filter { it.isNotBlank() }
+            } else {
+                emptyList()
+            }
             list.add(
                 DriveFileItem(
                     id = f.optString("id"),
@@ -296,10 +320,35 @@ class GoogleWorkspaceApiClient(
                     modifiedTime = f.optString("modifiedTime"),
                     webViewLink = f.optString("webViewLink").takeIf { it.isNotBlank() },
                     thumbnailLink = f.optString("thumbnailLink").takeIf { it.isNotBlank() },
+                    parents = parents,
                 )
             )
         }
         return list
+    }
+
+    suspend fun listAllFolders(
+        accessToken: String,
+        forceRefresh: Boolean = false,
+    ): List<DriveFileItem> = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        val tokenHash = accessToken.hashCode()
+        if (!forceRefresh &&
+            cachedFolders.isNotEmpty() &&
+            cachedFoldersTokenHash == tokenHash &&
+            (now - cachedFoldersAtMs) < FOLDER_CACHE_TTL_MS
+        ) {
+            return@withContext cachedFolders
+        }
+        val folders = fetchDriveQuery(
+            accessToken = accessToken,
+            qParam = "trashed = false and mimeType = 'application/vnd.google-apps.folder'",
+            pageSize = 150,
+        )
+        cachedFolders = folders
+        cachedFoldersTokenHash = tokenHash
+        cachedFoldersAtMs = now
+        folders
     }
 
     suspend fun listDriveCandidatePool(
@@ -424,6 +473,76 @@ class GoogleWorkspaceApiClient(
             pageSize = pageSize,
         )
         items.filter { it.isFolder } + items.filterNot { it.isFolder }
+    }
+
+    suspend fun smartSearchDriveWithFolders(
+        accessToken: String,
+        query: String,
+        maxResults: Int = 15,
+    ): DriveFolderSearchResult = withContext(Dispatchers.IO) {
+        val allFolders = listAllFolders(accessToken)
+        val split = UzbekSmartSearch.matchBestFolderAndRemainingTopic(query, allFolders)
+
+        if (split != null) {
+            val directChildren = listDriveFolderContents(accessToken, split.folder.id, pageSize = 80)
+            val explicitFolderIntent = UzbekSmartSearch.hasExplicitFolderContentsIntent(query)
+
+            if (split.wantsAllContents || (explicitFolderIntent && split.remainingTopicTokens.isEmpty())) {
+                val combined = (listOf(split.folder) + directChildren).distinctBy { it.id }
+                return@withContext DriveFolderSearchResult(
+                    matchedFolder = split.folder,
+                    folderChildren = directChildren,
+                    matchedItems = combined.take(maxResults),
+                    wantsAllFolderContents = true,
+                )
+            }
+
+            // User named a subject folder AND a topic inside it (e.g. "iqtisodiyot nazariyasidan 3-mavzu")
+            val topicQuery = split.remainingTopicQuery
+            val directMatches = UzbekSmartSearch.rankFilesHeuristically(topicQuery, directChildren)
+            if (directMatches.isNotEmpty()) {
+                return@withContext DriveFolderSearchResult(
+                    matchedFolder = split.folder,
+                    folderChildren = directChildren,
+                    matchedItems = directMatches.take(maxResults),
+                    wantsAllFolderContents = false,
+                )
+            }
+
+            // Check 1 level of subfolders inside the subject folder in parallel
+            val subfolders = directChildren.filter { it.isFolder }.take(6)
+            val nestedChildren = if (subfolders.isNotEmpty()) {
+                coroutineScope {
+                    subfolders.map { sub ->
+                        async {
+                            runCatching { listDriveFolderContents(accessToken, sub.id, pageSize = 50) }
+                                .getOrDefault(emptyList())
+                        }
+                    }.awaitAll().flatten()
+                }
+            } else {
+                emptyList()
+            }
+
+            val allScopedCandidates = (directChildren + nestedChildren).distinctBy { it.id }
+            val nestedMatches = UzbekSmartSearch.rankFilesHeuristically(topicQuery, allScopedCandidates)
+            return@withContext DriveFolderSearchResult(
+                matchedFolder = split.folder,
+                folderChildren = allScopedCandidates,
+                matchedItems = nestedMatches.take(maxResults),
+                wantsAllFolderContents = false,
+            )
+        }
+
+        // No specific subject folder matched -> search general Drive pool
+        val pool = listDriveCandidatePool(accessToken, query, maxCandidates = 80)
+        val heuristic = UzbekSmartSearch.rankFilesHeuristically(query, pool)
+        DriveFolderSearchResult(
+            matchedFolder = null,
+            folderChildren = pool,
+            matchedItems = heuristic.take(maxResults),
+            wantsAllFolderContents = false,
+        )
     }
 
     suspend fun downloadDriveFileForAnalysis(

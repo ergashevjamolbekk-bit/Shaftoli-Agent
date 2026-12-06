@@ -43,6 +43,7 @@ data class AgentToolPlan(
     val needsWeather: Boolean = false,
     val weatherCity: String = "",
     val reasonSummary: String = "",
+    val fastFileDelivery: Boolean = false,
 ) {
     val requiresWorkspaceToken: Boolean
         get() = needsContacts || needsGmail || needsDriveSearch || needsDriveAnalysis || needsCalendar
@@ -167,7 +168,7 @@ class WorkspaceAiAgent {
                     Classify the user's request and decide which Google Workspace or Weather tools are needed.
                     Respond strictly in JSON matching the schema.
                     Rules:
-                    - If the user asks to find, list, get, send to chat, share, or download a Drive file or folder (e.g. "3 mavzuni top", "papkalarimni ko'rsat", "3-mavzu papkasini chatga yubor", "shartnoma pdfni tashla"), set needsDriveSearch=true, extract the search phrase into driveQuery (or "" if listing all), and keep needsDriveAnalysis=false.
+                    - If the user asks to find, list, get, send to chat, share, or download a Drive file, folder, folder contents, or topic from a subject folder (e.g. "3 mavzuni top", "papkalarimni ko'rsat", "iqtisodiyot nazariyasi papkasi ichidagi fayllarni yubor", "iqtisodiyot nazariyasi fanidan 3-mavzuni topib ber"), set needsDriveSearch=true, put the full relevant subject/folder/topic phrase into driveQuery, and keep needsDriveAnalysis=false.
                     - Set needsDriveAnalysis=true ONLY when the user specifically wants the file or folder contents analyzed, read, summarized, or explained.
                     - If the user asks to explain a general educational/conceptual topic with no personal file or Workspace data, set all tool booleans to false.
                     """.trimIndent()
@@ -213,6 +214,11 @@ class WorkspaceAiAgent {
     }
 
     suspend fun planTools(userPrompt: String, defaultCity: String): AgentToolPlan {
+        tryFastLocalDrivePlan(userPrompt)?.let { fastPlan ->
+            Log.d(TAG, "Using fast local Drive plan for prompt")
+            return fastPlan
+        }
+
         val rawPlan = try {
             val jsonStr = withTimeout(18_000L) {
                 val sb = StringBuilder()
@@ -253,16 +259,54 @@ class WorkspaceAiAgent {
         return applyDriveHeuristicSafetyNet(userPrompt, rawPlan)
     }
 
+    private fun tryFastLocalDrivePlan(userPrompt: String): AgentToolPlan? {
+        val lower = userPrompt.lowercase()
+        val hasOtherToolCue = listOf(
+            "gmail", "email", "pochta", "xat", "kalendar", "calendar", "reja", "uchrashuv",
+            "kontakt", "contact", "telefon", "nomer", "raqam", "ob-havo", "havo", "harorat", "yomg'ir"
+        ).any { it in lower }
+        if (hasOtherToolCue) return null
+
+        val wantsAnalysisOrExplanation = listOf(
+            "tahlil", "o'qib", "oqib", "mazmun", "xulosa", "tarjima", "tushuntir",
+            "qisqacha", "nima yozilgan", "nima haqida", "haqida gapir", "qanday ishlaydi"
+        ).any { it in lower }
+        if (wantsAnalysisOrExplanation) return null
+
+        val hasDriveObjectCue = listOf(
+            "fayl", "file", "papka", "papaka", "jild", "folder", "drive", "drayv", "hujjat",
+            ".pdf", "pdf", ".doc", "docx", ".xls", "xlsx", ".ppt", "pptx",
+            "prezentatsiya", "taqdimot", "slayd", "mavzu", "dars", "fanidan", "fandan",
+            "leksiya", "maruza", "ma'ruza", "файл", "папка", "документ"
+        ).any { it in lower }
+
+        val hasRetrievalVerb = listOf(
+            "top", "yubor", "yubir", "tashla", "jo'nat", "jonat", "chatga", "ulash",
+            "yukla", "ko'rsat", "korsat", "chiqar", "och", "ber", "найди", "покажи", "отправ"
+        ).any { it in lower }
+
+        if (hasDriveObjectCue && hasRetrievalVerb) {
+            return AgentToolPlan(
+                needsDriveSearch = true,
+                driveQuery = userPrompt,
+                needsDriveAnalysis = false,
+                reasonSummary = "Drive papka va fayllarini tezkor qidirish",
+                fastFileDelivery = true,
+            )
+        }
+        return null
+    }
+
     private fun applyDriveHeuristicSafetyNet(userPrompt: String, plan: AgentToolPlan): AgentToolPlan {
         if (plan.needsDriveSearch || plan.needsDriveAnalysis) return plan
         val lower = userPrompt.lowercase()
         val hasExplicitFileNoun = listOf(
-            "fayl", "file", "papka", "jild", "folder", "drive", "drayv", "hujjat", "document",
+            "fayl", "file", "papka", "papaka", "jild", "folder", "drive", "drayv", "hujjat", "document",
             ".pdf", "pdf", ".doc", "docx", ".xls", "xlsx", ".ppt", "pptx",
-            "prezentatsiya", "taqdimot", "slayd", "файл", "папка", "документ"
+            "prezentatsiya", "taqdimot", "slayd", "fanidan", "fandan", "mavzu", "файл", "папка", "документ"
         ).any { it in lower }
         val hasSendOrFindVerb = listOf(
-            "top", "yubor", "tashla", "jo'nat", "jonat", "chatga", "ulash", "yuklab", "ko'rsat", "korsat", "найди", "отправ"
+            "top", "yubor", "yubir", "tashla", "jo'nat", "jonat", "chatga", "ulash", "yuklab", "ko'rsat", "korsat", "chiqar", "ber", "найди", "отправ"
         ).any { it in lower }
 
         if (hasExplicitFileNoun && hasSendOrFindVerb && !plan.needsGmail && !plan.needsContacts && !plan.needsCalendar) {

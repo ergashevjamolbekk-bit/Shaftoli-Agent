@@ -388,17 +388,36 @@ class MainWorkspaceViewModel(
 
                     if (plan.needsDriveSearch || plan.needsDriveAnalysis) {
                         val queryHint = plan.driveFileHint.ifBlank { plan.driveQuery }
-                        _agentStatusText.value = "Google Drive fayllari aqlli qidirilmoqda..."
+                        _agentStatusText.value = "Google Drive papka va fayllari tezkor qidirilmoqda..."
                         try {
-                            val candidatePool = workspaceApi.listDriveCandidatePool(token, queryHint, maxCandidates = 80)
-                            val files = aiAgent.rankDriveFilesSemantically(trimmed, queryHint, candidatePool)
-                            if (queryHint.isBlank()) _driveFiles.value = candidatePool.take(24)
-                            usedTools.add("Drive (${files.size})")
-                            matchedDriveFilesForReply = files.take(5)
+                            val folderResult = workspaceApi.smartSearchDriveWithFolders(
+                                accessToken = token,
+                                query = queryHint,
+                                maxResults = 15,
+                            )
+                            val files = when {
+                                folderResult.matchedItems.isNotEmpty() -> folderResult.matchedItems
+                                folderResult.folderChildren.isNotEmpty() -> {
+                                    _agentStatusText.value = "AI eng mos fayllarni saralamoqda..."
+                                    aiAgent.rankDriveFilesSemantically(trimmed, queryHint, folderResult.folderChildren)
+                                }
+                                else -> emptyList()
+                            }
+                            if (queryHint.isBlank() && folderResult.matchedFolder == null) {
+                                _driveFiles.value = folderResult.folderChildren.take(24)
+                            }
+                            usedTools.add(
+                                if (folderResult.matchedFolder != null) {
+                                    "Drive • ${folderResult.matchedFolder.name} (${files.size})"
+                                } else {
+                                    "Drive (${files.size})"
+                                }
+                            )
+                            matchedDriveFilesForReply = files.take(15)
                             _streamingDriveFiles.value = matchedDriveFilesForReply
 
                             if (plan.needsDriveAnalysis && files.isNotEmpty()) {
-                                val target = files.first()
+                                val target = files.firstOrNull { !it.isFolder } ?: files.first()
                                 _agentStatusText.value = "'${target.name}' fayli AI bilan tahlil qilinmoqda..."
                                 val (bytes, mime) = workspaceApi.downloadDriveFileForAnalysis(token, target)
                                 val analysisBuffer = StringBuilder()
@@ -433,7 +452,62 @@ class MainWorkspaceViewModel(
                                 _agentStatusText.value = null
                                 _isAgentBusy.value = false
                                 return@launch
+                            } else if (
+                                !plan.needsDriveAnalysis &&
+                                plan.fastFileDelivery &&
+                                matchedDriveFilesForReply.isNotEmpty() &&
+                                usedTools.size == 1 &&
+                                !plan.needsWeather &&
+                                firstDisabledError == null
+                            ) {
+                                val folder = folderResult.matchedFolder
+                                val instantReply = when {
+                                    folder != null && folderResult.wantsAllFolderContents -> {
+                                        if (folderResult.folderChildren.isEmpty()) {
+                                            "📁 '${folder.name}' papkasi topildi, lekin uning ichida hozircha fayl yo'q."
+                                        } else {
+                                            val extraNote = if (folderResult.folderChildren.size > 14) {
+                                                " (Chatda dastlabki 14 tasi ko'rsatildi; hammasini ko'rish uchun papka kartasidagi Ochish tugmasini bosing.)"
+                                            } else {
+                                                ""
+                                            }
+                                            "📁 '${folder.name}' papkasi va uning ichidagi ${folderResult.folderChildren.size} ta element topildi.$extraNote\n\nQuyidagi kartalardan ochishingiz, ulashishingiz, yuklab olishingiz yoki AI tahlil qilishingiz mumkin."
+                                        }
+                                    }
+                                    folder != null -> {
+                                        "📁 '${folder.name}' papkasidan mos fayl(lar) topildi (${matchedDriveFilesForReply.size} ta).\n\nQuyidagi kartalardan yuklab olishingiz, ulashishingiz yoki tahlil qilishingiz mumkin."
+                                    }
+                                    else -> {
+                                        "Google Drive'dan ${matchedDriveFilesForReply.size} ta mos fayl/papka topildi.\n\nQuyidagi kartalardan yuklab olishingiz, ulashishingiz yoki tahlil qilishingiz mumkin."
+                                    }
+                                }
+                                val encodedFiles = DriveFileJsonCodec.encodeList(matchedDriveFilesForReply)
+                                val savedRes = firestoreRepository.addMessage(
+                                    userId = currentUserId,
+                                    role = "model",
+                                    content = instantReply,
+                                    toolSummary = usedTools.joinToString(" • "),
+                                    attachmentTitle = folder?.name ?: matchedDriveFilesForReply.firstOrNull()?.name,
+                                    attachedFilesJson = encodedFiles,
+                                )
+                                savedRes.onSuccess { msgId ->
+                                    _messageDriveFiles.value = _messageDriveFiles.value + (msgId to matchedDriveFilesForReply)
+                                }
+                                _streamingReply.value = null
+                                _streamingDriveFiles.value = emptyList()
+                                _agentStatusText.value = null
+                                _isAgentBusy.value = false
+                                return@launch
                             } else {
+                                if (folderResult.matchedFolder != null) {
+                                    contextBuilder.append("Matched subject folder: ${folderResult.matchedFolder.name} (items inside: ${folderResult.folderChildren.size})\n")
+                                    if (files.isEmpty() && folderResult.folderChildren.isNotEmpty()) {
+                                        contextBuilder.append("Available files inside '${folderResult.matchedFolder.name}':\n")
+                                        folderResult.folderChildren.take(12).forEach { child ->
+                                            contextBuilder.append("- ${child.name}\n")
+                                        }
+                                    }
+                                }
                                 contextBuilder.append(formatDriveContext(files)).append("\n\n")
                             }
                         } catch (e: CancellationException) {
