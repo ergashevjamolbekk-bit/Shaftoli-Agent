@@ -1,0 +1,1049 @@
+package com.example.viewmodel
+
+import android.content.Context
+import android.net.Uri
+import android.util.Log
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.core.DriveFileActions
+import com.example.data.ai.AgentToolPlan
+import com.example.data.ai.WorkspaceAiAgent
+import com.example.data.repository.FirestoreRepository
+import com.example.data.repository.GoogleWorkspaceApiClient
+import com.example.data.repository.WeatherRepository
+import com.example.data.repository.WorkspaceApiDisabledException
+import com.example.data.repository.WorkspaceUnauthorizedException
+import com.example.model.CalendarEventItem
+import com.example.model.ChatMessage
+import com.example.model.ContactItem
+import com.example.model.DriveFileItem
+import com.example.model.DriveFileJsonCodec
+import com.example.model.GmailMessageItem
+import com.example.model.UserProfile
+import com.example.model.WeatherInfo
+import com.example.model.WorkspaceNote
+import com.google.firebase.firestore.FirebaseFirestoreException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+
+sealed interface FirestoreState<out T> {
+    data object Loading : FirestoreState<Nothing>
+    data class Success<T>(val data: T) : FirestoreState<T>
+    data class Error(val message: String) : FirestoreState<Nothing>
+}
+
+data class WorkspaceErrorState(
+    val message: String,
+    val activationUrl: String? = null,
+)
+
+data class AnalysisSheetState(
+    val isOpen: Boolean = false,
+    val title: String = "",
+    val subtitle: String = "",
+    val sourceType: String = "drive",
+    val sourceRef: String? = null,
+    val driveFile: DriveFileItem? = null,
+    val isLoading: Boolean = false,
+    val content: String = "",
+    val error: String? = null,
+    val errorActivationUrl: String? = null,
+)
+
+data class ShareFileRequest(
+    val uri: Uri,
+    val mimeType: String,
+    val fileName: String,
+)
+
+data class DriveFolderBreadcrumb(
+    val id: String,
+    val name: String,
+)
+
+class MainWorkspaceViewModel(
+    private val firestoreRepository: FirestoreRepository,
+    private val workspaceApi: GoogleWorkspaceApiClient,
+    private val weatherRepository: WeatherRepository,
+    private val aiAgent: WorkspaceAiAgent,
+    private val currentUserId: String,
+    initialDisplayName: String,
+    initialEmail: String,
+    initialPhotoUrl: String?,
+) : ViewModel() {
+
+    companion object {
+        private const val TAG = "MainWorkspaceVM"
+        private const val STOP_TIMEOUT_MS = 5000L
+    }
+
+    val userProfileState: StateFlow<FirestoreState<UserProfile?>> =
+        firestoreRepository.observeUserProfile(currentUserId)
+            .map<UserProfile?, FirestoreState<UserProfile?>> { FirestoreState.Success(it) }
+            .catch { error ->
+                val firestoreErr = generateSequence(error) { it.cause }
+                    .filterIsInstance<FirebaseFirestoreException>()
+                    .firstOrNull()
+                if (firestoreErr == null && error is CancellationException) throw error
+                val root = firestoreErr ?: error
+                Log.w(TAG, "Error observing profile", root)
+                emit(FirestoreState.Error(root.message ?: "Profilni yuklab bo'lmadi"))
+            }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), FirestoreState.Loading)
+
+    val messagesState: StateFlow<FirestoreState<List<ChatMessage>>> =
+        firestoreRepository.observeMessages(currentUserId)
+            .map<List<ChatMessage>, FirestoreState<List<ChatMessage>>> { FirestoreState.Success(it) }
+            .catch { error ->
+                val firestoreErr = generateSequence(error) { it.cause }
+                    .filterIsInstance<FirebaseFirestoreException>()
+                    .firstOrNull()
+                if (firestoreErr == null && error is CancellationException) throw error
+                val root = firestoreErr ?: error
+                Log.w(TAG, "Error observing messages", root)
+                emit(FirestoreState.Error(root.message ?: "Xabarlarni yuklab bo'lmadi"))
+            }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), FirestoreState.Loading)
+
+    val notesState: StateFlow<FirestoreState<List<WorkspaceNote>>> =
+        firestoreRepository.observeNotes(currentUserId)
+            .map<List<WorkspaceNote>, FirestoreState<List<WorkspaceNote>>> { FirestoreState.Success(it) }
+            .catch { error ->
+                val firestoreErr = generateSequence(error) { it.cause }
+                    .filterIsInstance<FirebaseFirestoreException>()
+                    .firstOrNull()
+                if (firestoreErr == null && error is CancellationException) throw error
+                val root = firestoreErr ?: error
+                Log.w(TAG, "Error observing notes", root)
+                emit(FirestoreState.Error(root.message ?: "Eslatmalarni yuklab bo'lmadi"))
+            }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), FirestoreState.Loading)
+
+    private val _workspaceToken = MutableStateFlow<String?>(null)
+    val workspaceToken: StateFlow<String?> = _workspaceToken.asStateFlow()
+
+    private val _needsWorkspaceConsent = MutableStateFlow(false)
+    val needsWorkspaceConsent: StateFlow<Boolean> = _needsWorkspaceConsent.asStateFlow()
+
+    private val _isAuthorizingWorkspace = MutableStateFlow(false)
+    val isAuthorizingWorkspace: StateFlow<Boolean> = _isAuthorizingWorkspace.asStateFlow()
+
+    private val _isAgentBusy = MutableStateFlow(false)
+    val isAgentBusy: StateFlow<Boolean> = _isAgentBusy.asStateFlow()
+
+    private val _agentStatusText = MutableStateFlow<String?>(null)
+    val agentStatusText: StateFlow<String?> = _agentStatusText.asStateFlow()
+
+    private val _streamingReply = MutableStateFlow<String?>(null)
+    val streamingReply: StateFlow<String?> = _streamingReply.asStateFlow()
+
+    private val _agentError = MutableStateFlow<WorkspaceErrorState?>(null)
+    val agentError: StateFlow<WorkspaceErrorState?> = _agentError.asStateFlow()
+
+    private val _pendingWorkspacePrompt = MutableStateFlow<String?>(null)
+    val pendingWorkspacePrompt: StateFlow<String?> = _pendingWorkspacePrompt.asStateFlow()
+
+    // Gmail state
+    private val _gmailMessages = MutableStateFlow<List<GmailMessageItem>>(emptyList())
+    val gmailMessages: StateFlow<List<GmailMessageItem>> = _gmailMessages.asStateFlow()
+    private val _isGmailLoading = MutableStateFlow(false)
+    val isGmailLoading: StateFlow<Boolean> = _isGmailLoading.asStateFlow()
+    private val _gmailError = MutableStateFlow<WorkspaceErrorState?>(null)
+    val gmailError: StateFlow<WorkspaceErrorState?> = _gmailError.asStateFlow()
+
+    // Drive state
+    private val _driveFiles = MutableStateFlow<List<DriveFileItem>>(emptyList())
+    val driveFiles: StateFlow<List<DriveFileItem>> = _driveFiles.asStateFlow()
+    private val _isDriveLoading = MutableStateFlow(false)
+    val isDriveLoading: StateFlow<Boolean> = _isDriveLoading.asStateFlow()
+    private val _driveError = MutableStateFlow<WorkspaceErrorState?>(null)
+    val driveError: StateFlow<WorkspaceErrorState?> = _driveError.asStateFlow()
+    private val _driveFilter = MutableStateFlow("all")
+    val driveFilter: StateFlow<String> = _driveFilter.asStateFlow()
+    private val _driveFolderPath = MutableStateFlow<List<DriveFolderBreadcrumb>>(emptyList())
+    val driveFolderPath: StateFlow<List<DriveFolderBreadcrumb>> = _driveFolderPath.asStateFlow()
+
+    // Calendar state
+    private val _calendarEvents = MutableStateFlow<List<CalendarEventItem>>(emptyList())
+    val calendarEvents: StateFlow<List<CalendarEventItem>> = _calendarEvents.asStateFlow()
+    private val _isCalendarLoading = MutableStateFlow(false)
+    val isCalendarLoading: StateFlow<Boolean> = _isCalendarLoading.asStateFlow()
+    private val _calendarError = MutableStateFlow<WorkspaceErrorState?>(null)
+    val calendarError: StateFlow<WorkspaceErrorState?> = _calendarError.asStateFlow()
+    private val _calendarSpanMode = MutableStateFlow("today") // today, tomorrow, week
+    val calendarSpanMode: StateFlow<String> = _calendarSpanMode.asStateFlow()
+
+    // Contacts state
+    private val _contacts = MutableStateFlow<List<ContactItem>>(emptyList())
+    val contacts: StateFlow<List<ContactItem>> = _contacts.asStateFlow()
+    private val _isContactsLoading = MutableStateFlow(false)
+    val isContactsLoading: StateFlow<Boolean> = _isContactsLoading.asStateFlow()
+    private val _contactsError = MutableStateFlow<WorkspaceErrorState?>(null)
+    val contactsError: StateFlow<WorkspaceErrorState?> = _contactsError.asStateFlow()
+
+    // Weather state
+    private val _weatherInfo = MutableStateFlow<WeatherInfo?>(null)
+    val weatherInfo: StateFlow<WeatherInfo?> = _weatherInfo.asStateFlow()
+    private val _isWeatherLoading = MutableStateFlow(false)
+    val isWeatherLoading: StateFlow<Boolean> = _isWeatherLoading.asStateFlow()
+    private val _weatherError = MutableStateFlow<String?>(null)
+    val weatherError: StateFlow<String?> = _weatherError.asStateFlow()
+
+    // Analysis Modal Sheet state
+    private val _analysisSheet = MutableStateFlow(AnalysisSheetState())
+    val analysisSheet: StateFlow<AnalysisSheetState> = _analysisSheet.asStateFlow()
+
+    private val _snackbarMessage = MutableStateFlow<String?>(null)
+    val snackbarMessage: StateFlow<String?> = _snackbarMessage.asStateFlow()
+
+    private val _activeFileTransferId = MutableStateFlow<String?>(null)
+    val activeFileTransferId: StateFlow<String?> = _activeFileTransferId.asStateFlow()
+
+    private val _messageDriveFiles = MutableStateFlow<Map<String, List<DriveFileItem>>>(emptyMap())
+    val messageDriveFiles: StateFlow<Map<String, List<DriveFileItem>>> = _messageDriveFiles.asStateFlow()
+
+    private val _streamingDriveFiles = MutableStateFlow<List<DriveFileItem>>(emptyList())
+    val streamingDriveFiles: StateFlow<List<DriveFileItem>> = _streamingDriveFiles.asStateFlow()
+
+    private val _shareFileEvents = MutableSharedFlow<ShareFileRequest>(extraBufferCapacity = 1)
+    val shareFileEvents: SharedFlow<ShareFileRequest> = _shareFileEvents.asSharedFlow()
+
+    init {
+        viewModelScope.launch {
+            firestoreRepository.ensureUserProfile(
+                userId = currentUserId,
+                displayName = initialDisplayName,
+                email = initialEmail,
+                photoUrl = initialPhotoUrl,
+            )
+        }
+        loadWeather("Tashkent")
+    }
+
+    private fun currentLanguage(): String {
+        val state = userProfileState.value
+        return (state as? FirestoreState.Success)?.data?.preferredLanguage ?: "uz"
+    }
+
+    private fun currentCity(): String {
+        val state = userProfileState.value
+        return (state as? FirestoreState.Success)?.data?.preferredCity ?: "Tashkent"
+    }
+
+    fun setAuthorizingWorkspace(loading: Boolean) {
+        _isAuthorizingWorkspace.value = loading
+    }
+
+    fun onWorkspaceTokenAcquired(token: String) {
+        _workspaceToken.value = token
+        _needsWorkspaceConsent.value = false
+        _isAuthorizingWorkspace.value = false
+
+        // Automatically load initial Workspace previews
+        loadGmail("")
+        loadDrive("", _driveFilter.value)
+        loadCalendar(_calendarSpanMode.value)
+        loadContacts("")
+
+        val pending = _pendingWorkspacePrompt.value
+        if (!pending.isNullOrBlank()) {
+            _pendingWorkspacePrompt.value = null
+            sendAgentMessage(pending, skipSavingUserMessage = true)
+        }
+    }
+
+    fun onWorkspaceAuthRequired(errorMessage: String? = null) {
+        _needsWorkspaceConsent.value = true
+        _isAuthorizingWorkspace.value = false
+        if (!errorMessage.isNullOrBlank()) {
+            _snackbarMessage.value = errorMessage
+        }
+    }
+
+    fun clearSnackbar() {
+        _snackbarMessage.value = null
+    }
+
+    fun showMessage(message: String) {
+        _snackbarMessage.value = message
+    }
+
+    fun dismissAgentError() {
+        _agentError.value = null
+    }
+
+    // --- AGENT CHAT ---
+
+    fun sendAgentMessage(prompt: String, skipSavingUserMessage: Boolean = false) {
+        val trimmed = prompt.trim()
+        if (trimmed.isBlank() || _isAgentBusy.value) return
+
+        viewModelScope.launch {
+            _agentError.value = null
+            _isAgentBusy.value = true
+            _streamingReply.value = null
+            _streamingDriveFiles.value = emptyList()
+            _agentStatusText.value = "So'rov tahlil qilinmoqda..."
+
+            try {
+                if (!skipSavingUserMessage) {
+                    firestoreRepository.addMessage(currentUserId, "user", trimmed)
+                }
+
+                val plan = aiAgent.planTools(trimmed, currentCity())
+                val token = _workspaceToken.value
+
+                if (plan.requiresWorkspaceToken && token.isNullOrBlank()) {
+                    _pendingWorkspacePrompt.value = trimmed
+                    _needsWorkspaceConsent.value = true
+                    _isAgentBusy.value = false
+                    _agentStatusText.value = null
+                    _snackbarMessage.value = "Google Workspace ma'lumotlari uchun ruxsat bering."
+                    return@launch
+                }
+
+                val contextBuilder = StringBuilder()
+                val usedTools = mutableListOf<String>()
+                var firstDisabledError: WorkspaceApiDisabledException? = null
+                var matchedDriveFilesForReply: List<DriveFileItem> = emptyList()
+
+                if (plan.needsWeather) {
+                    _agentStatusText.value = "Ob-havo ma'lumotlari olinmoqda..."
+                    val city = plan.weatherCity.ifBlank { currentCity() }
+                    try {
+                        val weather = weatherRepository.fetchWeatherByCity(city)
+                        _weatherInfo.value = weather
+                        usedTools.add("Ob-havo (${weather.cityName})")
+                        contextBuilder.append(formatWeatherContext(weather)).append("\n\n")
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        contextBuilder.append("Weather error for $city: ${e.message}\n\n")
+                    }
+                }
+
+                if (token != null) {
+                    if (plan.needsContacts) {
+                        _agentStatusText.value = "Kontaktlar qidirilmoqda..."
+                        try {
+                            val contactsList = workspaceApi.searchContacts(token, plan.contactQuery)
+                            if (plan.contactQuery.isBlank()) _contacts.value = contactsList
+                            usedTools.add("Kontaktlar (${contactsList.size})")
+                            contextBuilder.append(formatContactsContext(contactsList)).append("\n\n")
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: WorkspaceUnauthorizedException) {
+                            throw e
+                        } catch (e: WorkspaceApiDisabledException) {
+                            if (firstDisabledError == null) firstDisabledError = e
+                            contextBuilder.append("Contacts unavailable: ${e.apiService} is disabled.\n\n")
+                        }
+                    }
+
+                    if (plan.needsGmail) {
+                        _agentStatusText.value = "Gmail xabarlari o'qilmoqda..."
+                        try {
+                            val emails = workspaceApi.listGmailMessages(token, plan.gmailQuery, maxResults = 6)
+                            if (plan.gmailQuery.isBlank()) _gmailMessages.value = emails
+                            usedTools.add("Gmail (${emails.size})")
+                            contextBuilder.append(formatGmailContext(emails, plan.translateToLanguage)).append("\n\n")
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: WorkspaceUnauthorizedException) {
+                            throw e
+                        } catch (e: WorkspaceApiDisabledException) {
+                            if (firstDisabledError == null) firstDisabledError = e
+                            contextBuilder.append("Gmail unavailable: ${e.apiService} is disabled.\n\n")
+                        }
+                    }
+
+                    if (plan.needsCalendar) {
+                        _agentStatusText.value = "Kunlik rejalar tekshirilmoqda..."
+                        try {
+                            val events = workspaceApi.getCalendarEvents(token, dayOffset = plan.calendarDayOffset, daysSpan = 1)
+                            if (plan.calendarDayOffset == 0) _calendarEvents.value = events
+                            usedTools.add("Kalendar (${events.size})")
+                            contextBuilder.append(formatCalendarContext(events)).append("\n\n")
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: WorkspaceUnauthorizedException) {
+                            throw e
+                        } catch (e: WorkspaceApiDisabledException) {
+                            if (firstDisabledError == null) firstDisabledError = e
+                            contextBuilder.append("Calendar unavailable: ${e.apiService} is disabled.\n\n")
+                        }
+                    }
+
+                    if (plan.needsDriveSearch || plan.needsDriveAnalysis) {
+                        val queryHint = plan.driveFileHint.ifBlank { plan.driveQuery }
+                        _agentStatusText.value = "Google Drive fayllari aqlli qidirilmoqda..."
+                        try {
+                            val candidatePool = workspaceApi.listDriveCandidatePool(token, queryHint, maxCandidates = 80)
+                            val files = aiAgent.rankDriveFilesSemantically(trimmed, queryHint, candidatePool)
+                            if (queryHint.isBlank()) _driveFiles.value = candidatePool.take(24)
+                            usedTools.add("Drive (${files.size})")
+                            matchedDriveFilesForReply = files.take(5)
+                            _streamingDriveFiles.value = matchedDriveFilesForReply
+
+                            if (plan.needsDriveAnalysis && files.isNotEmpty()) {
+                                val target = files.first()
+                                _agentStatusText.value = "'${target.name}' fayli AI bilan tahlil qilinmoqda..."
+                                val (bytes, mime) = workspaceApi.downloadDriveFileForAnalysis(token, target)
+                                val analysisBuffer = StringBuilder()
+                                aiAgent.streamAnalyzeDriveFile(
+                                    file = target,
+                                    bytes = bytes,
+                                    resolvedMimeType = mime,
+                                    analysisPrompt = trimmed,
+                                    languageCode = currentLanguage(),
+                                ).collect { partial ->
+                                    _streamingReply.value = partial
+                                    analysisBuffer.clear()
+                                    analysisBuffer.append(partial)
+                                }
+                                val finalAnalysis = analysisBuffer.toString()
+                                if (finalAnalysis.isNotBlank()) {
+                                    val encodedFiles = DriveFileJsonCodec.encodeList(matchedDriveFilesForReply)
+                                    val savedRes = firestoreRepository.addMessage(
+                                        userId = currentUserId,
+                                        role = "model",
+                                        content = finalAnalysis,
+                                        toolSummary = "Drive Tahlil: ${target.name}",
+                                        attachmentTitle = target.name,
+                                        attachedFilesJson = encodedFiles,
+                                    )
+                                    savedRes.onSuccess { msgId ->
+                                        _messageDriveFiles.value = _messageDriveFiles.value + (msgId to matchedDriveFilesForReply)
+                                    }
+                                }
+                                _streamingReply.value = null
+                                _streamingDriveFiles.value = emptyList()
+                                _agentStatusText.value = null
+                                _isAgentBusy.value = false
+                                return@launch
+                            } else {
+                                contextBuilder.append(formatDriveContext(files)).append("\n\n")
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: WorkspaceUnauthorizedException) {
+                            throw e
+                        } catch (e: WorkspaceApiDisabledException) {
+                            if (firstDisabledError == null) firstDisabledError = e
+                            contextBuilder.append("Drive unavailable: ${e.apiService} is disabled.\n\n")
+                        }
+                    }
+                }
+
+                if (firstDisabledError != null) {
+                    val disabledErr = firstDisabledError!!
+                    _agentError.value = WorkspaceErrorState(
+                        message = disabledErr.message ?: "${disabledErr.apiService} Google Cloud loyihada yoqilmagan.",
+                        activationUrl = disabledErr.activationUrl,
+                    )
+                    if (usedTools.isEmpty() && !plan.needsWeather) {
+                        return@launch
+                    }
+                }
+
+                _agentStatusText.value = if (usedTools.isEmpty()) {
+                    "AI javob tayyorlamoqda..."
+                } else {
+                    "AI umumlashtirmoqda (${usedTools.joinToString(", ")})..."
+                }
+
+                val history = (messagesState.value as? FirestoreState.Success)?.data.orEmpty()
+                val replyBuffer = StringBuilder()
+                aiAgent.streamAgentReply(
+                    userPrompt = trimmed,
+                    history = history,
+                    toolContext = contextBuilder.toString().takeIf { it.isNotBlank() },
+                    languageCode = currentLanguage(),
+                ).collect { partial ->
+                    _streamingReply.value = partial
+                    replyBuffer.clear()
+                    replyBuffer.append(partial)
+                }
+
+                val finalReply = replyBuffer.toString()
+                if (finalReply.isNotBlank()) {
+                    val encodedFiles = DriveFileJsonCodec.encodeList(matchedDriveFilesForReply)
+                    val savedRes = firestoreRepository.addMessage(
+                        userId = currentUserId,
+                        role = "model",
+                        content = finalReply,
+                        toolSummary = usedTools.takeIf { it.isNotEmpty() }?.joinToString(" • "),
+                        attachmentTitle = matchedDriveFilesForReply.firstOrNull()?.name,
+                        attachedFilesJson = encodedFiles,
+                    )
+                    if (matchedDriveFilesForReply.isNotEmpty()) {
+                        savedRes.onSuccess { msgId ->
+                            _messageDriveFiles.value = _messageDriveFiles.value + (msgId to matchedDriveFilesForReply)
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: WorkspaceUnauthorizedException) {
+                _workspaceToken.value = null
+                _needsWorkspaceConsent.value = true
+                _pendingWorkspacePrompt.value = trimmed
+                _agentError.value = WorkspaceErrorState(
+                    message = "Google Workspace ruxsati yangilanishi kerak. Ruxsat tugmasini bosing."
+                )
+            } catch (e: WorkspaceApiDisabledException) {
+                Log.w(TAG, "Workspace API disabled: ${e.apiService}", e)
+                _agentError.value = WorkspaceErrorState(
+                    message = e.message ?: "${e.apiService} Google Cloud loyihada yoqilmagan.",
+                    activationUrl = e.activationUrl,
+                )
+            } catch (e: Exception) {
+                Log.e(TAG, "Agent execution failed", e)
+                _agentError.value = WorkspaceErrorState(
+                    message = e.localizedMessage ?: "AI agentda xatolik yuz berdi."
+                )
+            } finally {
+                _streamingReply.value = null
+                _streamingDriveFiles.value = emptyList()
+                _agentStatusText.value = null
+                _isAgentBusy.value = false
+            }
+        }
+    }
+
+    fun clearChatHistory() {
+        viewModelScope.launch {
+            val res = firestoreRepository.clearMessages(currentUserId)
+            if (res.isSuccess) {
+                _messageDriveFiles.value = emptyMap()
+            } else {
+                _snackbarMessage.value = res.exceptionOrNull()?.localizedMessage ?: "Tarixni tozalab bo'lmadi."
+            }
+        }
+    }
+
+    // --- WORKSPACE TABS DATA ---
+
+    fun loadGmail(query: String) {
+        val token = _workspaceToken.value ?: run {
+            _needsWorkspaceConsent.value = true
+            return
+        }
+        viewModelScope.launch {
+            _isGmailLoading.value = true
+            _gmailError.value = null
+            try {
+                _gmailMessages.value = workspaceApi.listGmailMessages(token, query, maxResults = 12)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: WorkspaceUnauthorizedException) {
+                _workspaceToken.value = null
+                _needsWorkspaceConsent.value = true
+                _gmailError.value = WorkspaceErrorState(e.message ?: "Ruxsat kerak")
+            } catch (e: WorkspaceApiDisabledException) {
+                _gmailError.value = WorkspaceErrorState(e.message ?: "Gmail API o'chirilgan.", e.activationUrl)
+            } catch (e: Exception) {
+                _gmailError.value = WorkspaceErrorState(e.localizedMessage ?: "Gmail xatolarini yuklab bo'lmadi.")
+            } finally {
+                _isGmailLoading.value = false
+            }
+        }
+    }
+
+    fun openDriveFolder(folder: DriveFileItem, fromRoot: Boolean = false) {
+        if (!folder.isFolder) return
+        val current = _driveFolderPath.value
+        _driveFolderPath.value = when {
+            fromRoot -> listOf(DriveFolderBreadcrumb(folder.id, folder.name))
+            current.lastOrNull()?.id == folder.id -> current
+            else -> current + DriveFolderBreadcrumb(folder.id, folder.name)
+        }
+        _driveFilter.value = "all"
+        loadDrive("", "all", folder.id)
+    }
+
+    fun navigateDriveBreadcrumb(index: Int) {
+        if (index < 0) {
+            _driveFolderPath.value = emptyList()
+            loadDrive("", _driveFilter.value, null)
+        } else {
+            val trimmed = _driveFolderPath.value.take(index + 1)
+            _driveFolderPath.value = trimmed
+            loadDrive("", _driveFilter.value, trimmed.lastOrNull()?.id)
+        }
+    }
+
+    fun navigateDriveUp(): Boolean {
+        val current = _driveFolderPath.value
+        if (current.isEmpty()) return false
+        val parentPath = current.dropLast(1)
+        _driveFolderPath.value = parentPath
+        loadDrive("", _driveFilter.value, parentPath.lastOrNull()?.id)
+        return true
+    }
+
+    fun loadDrive(
+        query: String,
+        filter: String = _driveFilter.value,
+        folderId: String? = _driveFolderPath.value.lastOrNull()?.id,
+    ) {
+        _driveFilter.value = filter
+        val token = _workspaceToken.value ?: run {
+            _needsWorkspaceConsent.value = true
+            return
+        }
+        viewModelScope.launch {
+            _isDriveLoading.value = true
+            _driveError.value = null
+            try {
+                val mimeArg = if (filter == "all") null else filter
+                val effectiveParent = if (query.isNotBlank()) null else folderId
+                _driveFiles.value = workspaceApi.searchDriveFiles(
+                    accessToken = token,
+                    query = query,
+                    mimeFilter = mimeArg,
+                    parentFolderId = effectiveParent,
+                    pageSize = 36,
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: WorkspaceUnauthorizedException) {
+                _workspaceToken.value = null
+                _needsWorkspaceConsent.value = true
+                _driveError.value = WorkspaceErrorState(e.message ?: "Ruxsat kerak")
+            } catch (e: WorkspaceApiDisabledException) {
+                _driveError.value = WorkspaceErrorState(e.message ?: "Google Drive API o'chirilgan.", e.activationUrl)
+            } catch (e: Exception) {
+                _driveError.value = WorkspaceErrorState(e.localizedMessage ?: "Drive fayllarini yuklab bo'lmadi.")
+            } finally {
+                _isDriveLoading.value = false
+            }
+        }
+    }
+
+    fun loadCalendar(spanMode: String = _calendarSpanMode.value) {
+        _calendarSpanMode.value = spanMode
+        val token = _workspaceToken.value ?: run {
+            _needsWorkspaceConsent.value = true
+            return
+        }
+        val (offset, span) = when (spanMode) {
+            "tomorrow" -> 1 to 1
+            "week" -> 0 to 7
+            else -> 0 to 1
+        }
+        viewModelScope.launch {
+            _isCalendarLoading.value = true
+            _calendarError.value = null
+            try {
+                _calendarEvents.value = workspaceApi.getCalendarEvents(token, offset, span)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: WorkspaceUnauthorizedException) {
+                _workspaceToken.value = null
+                _needsWorkspaceConsent.value = true
+                _calendarError.value = WorkspaceErrorState(e.message ?: "Ruxsat kerak")
+            } catch (e: WorkspaceApiDisabledException) {
+                _calendarError.value = WorkspaceErrorState(e.message ?: "Google Calendar API o'chirilgan.", e.activationUrl)
+            } catch (e: Exception) {
+                _calendarError.value = WorkspaceErrorState(e.localizedMessage ?: "Kalendar rejalarini yuklab bo'lmadi.")
+            } finally {
+                _isCalendarLoading.value = false
+            }
+        }
+    }
+
+    fun loadContacts(query: String) {
+        val token = _workspaceToken.value ?: run {
+            _needsWorkspaceConsent.value = true
+            return
+        }
+        viewModelScope.launch {
+            _isContactsLoading.value = true
+            _contactsError.value = null
+            try {
+                _contacts.value = workspaceApi.searchContacts(token, query)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: WorkspaceUnauthorizedException) {
+                _workspaceToken.value = null
+                _needsWorkspaceConsent.value = true
+                _contactsError.value = WorkspaceErrorState(e.message ?: "Ruxsat kerak")
+            } catch (e: WorkspaceApiDisabledException) {
+                _contactsError.value = WorkspaceErrorState(e.message ?: "Google People API o'chirilgan.", e.activationUrl)
+            } catch (e: Exception) {
+                _contactsError.value = WorkspaceErrorState(e.localizedMessage ?: "Kontaktlarni yuklab bo'lmadi.")
+            } finally {
+                _isContactsLoading.value = false
+            }
+        }
+    }
+
+    // --- WEATHER ---
+
+    fun loadWeather(city: String) {
+        viewModelScope.launch {
+            _isWeatherLoading.value = true
+            _weatherError.value = null
+            try {
+                _weatherInfo.value = weatherRepository.fetchWeatherByCity(city)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _weatherError.value = e.localizedMessage ?: "Ob-havo ma'lumotlarini olib bo'lmadi."
+            } finally {
+                _isWeatherLoading.value = false
+            }
+        }
+    }
+
+    fun loadWeatherByCoordinates(lat: Double, lon: Double) {
+        viewModelScope.launch {
+            _isWeatherLoading.value = true
+            _weatherError.value = null
+            try {
+                _weatherInfo.value = weatherRepository.fetchWeatherByCoordinates(lat, lon)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _weatherError.value = e.localizedMessage ?: "GPS bo'yicha ob-havo olinmadi."
+            } finally {
+                _isWeatherLoading.value = false
+            }
+        }
+    }
+
+    fun updatePreferences(city: String, languageCode: String) {
+        viewModelScope.launch {
+            val res = firestoreRepository.updatePreferences(currentUserId, city, languageCode)
+            if (res.isSuccess) {
+                _snackbarMessage.value = "Sozlamalar saqlandi"
+                loadWeather(city)
+            } else {
+                _snackbarMessage.value = res.exceptionOrNull()?.localizedMessage ?: "Saqlashda xatolik"
+            }
+        }
+    }
+
+    // --- MULTIMODAL FILE / EMAIL / NOTE ANALYSIS SHEET ---
+
+    fun analyzeDriveFile(file: DriveFileItem, customPrompt: String) {
+        val token = _workspaceToken.value ?: run {
+            _needsWorkspaceConsent.value = true
+            return
+        }
+        viewModelScope.launch {
+            _analysisSheet.value = AnalysisSheetState(
+                isOpen = true,
+                title = file.name,
+                subtitle = "Google Drive AI Tahlili",
+                sourceType = "drive",
+                sourceRef = file.name,
+                driveFile = file,
+                isLoading = true,
+                content = "",
+                error = null,
+            )
+            try {
+                val (bytes, resolvedMime) = workspaceApi.downloadDriveFileForAnalysis(token, file)
+                val effectivePrompt = customPrompt.trim().ifBlank {
+                    "Ushbu faylni batafsil tahlil qilib ber: asosiy mazmuni, muhim raqamlar/ma'lumotlar va xulosalarni yoz."
+                }
+                aiAgent.streamAnalyzeDriveFile(
+                    file = file,
+                    bytes = bytes,
+                    resolvedMimeType = resolvedMime,
+                    analysisPrompt = effectivePrompt,
+                    languageCode = currentLanguage(),
+                ).collect { partial ->
+                    _analysisSheet.value = _analysisSheet.value.copy(
+                        isLoading = false,
+                        content = partial,
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: WorkspaceUnauthorizedException) {
+                _workspaceToken.value = null
+                _needsWorkspaceConsent.value = true
+                _analysisSheet.value = _analysisSheet.value.copy(
+                    isLoading = false,
+                    error = e.message,
+                )
+            } catch (e: WorkspaceApiDisabledException) {
+                _analysisSheet.value = _analysisSheet.value.copy(
+                    isLoading = false,
+                    error = e.message,
+                    errorActivationUrl = e.activationUrl,
+                )
+            } catch (e: Exception) {
+                _analysisSheet.value = _analysisSheet.value.copy(
+                    isLoading = false,
+                    error = e.localizedMessage ?: "Faylni tahlil qilishda xatolik yuz berdi.",
+                )
+            }
+        }
+    }
+
+    fun runEmailAiAction(email: GmailMessageItem, mode: String) {
+        val (subtitle, prompt) = when (mode) {
+            "translate_uz" -> "O'zbek tiliga tarjima" to
+                "Ushbu email xabarini to'liq, tabiiy va aniq o'zbek tiliga tarjima qilib ber."
+            "translate_en" -> "Ingliz tiliga tarjima" to
+                "Translate this email accurately and naturally into English."
+            else -> "Email tahlili va xulosasi" to
+                "Ushbu emailni o'qib ber, asosiy mazmunini va bajarilishi kerak bo'lgan ishlarni qisqacha tushuntir."
+        }
+        viewModelScope.launch {
+            _analysisSheet.value = AnalysisSheetState(
+                isOpen = true,
+                title = email.subject,
+                subtitle = subtitle,
+                sourceType = "gmail",
+                sourceRef = email.from,
+                isLoading = true,
+                content = "",
+                error = null,
+            )
+            try {
+                aiAgent.streamEmailAction(
+                    email = email,
+                    actionPrompt = prompt,
+                    languageCode = currentLanguage(),
+                ).collect { partial ->
+                    _analysisSheet.value = _analysisSheet.value.copy(
+                        isLoading = false,
+                        content = partial,
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _analysisSheet.value = _analysisSheet.value.copy(
+                    isLoading = false,
+                    error = e.localizedMessage ?: "Emailni qayta ishlashda xatolik.",
+                )
+            }
+        }
+    }
+
+    fun summarizeDailyCalendarPlan() {
+        val events = _calendarEvents.value
+        val summaryPrompt = if (events.isEmpty()) {
+            "Bugungi kun uchun kalendarda tadbir yo'q. Samarali kun o'tkazish uchun qisqa tavsiya ber."
+        } else {
+            "Quyidagi kalendar rejalarimni tartiblab, kunlik reja va tayyorgarlik bo'yicha maslahat ber:\n" +
+                formatCalendarContext(events)
+        }
+        viewModelScope.launch {
+            _analysisSheet.value = AnalysisSheetState(
+                isOpen = true,
+                title = "Kunlik reja xulosasi",
+                subtitle = "Google Calendar AI Rejalashtiruvchi",
+                sourceType = "calendar",
+                sourceRef = _calendarSpanMode.value,
+                isLoading = true,
+            )
+            try {
+                aiAgent.streamAgentReply(
+                    userPrompt = summaryPrompt,
+                    history = emptyList(),
+                    toolContext = null,
+                    languageCode = currentLanguage(),
+                ).collect { partial ->
+                    _analysisSheet.value = _analysisSheet.value.copy(
+                        isLoading = false,
+                        content = partial,
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _analysisSheet.value = _analysisSheet.value.copy(
+                    isLoading = false,
+                    error = e.localizedMessage ?: "Rejani tuzishda xatolik.",
+                )
+            }
+        }
+    }
+
+    fun closeAnalysisSheet() {
+        _analysisSheet.value = AnalysisSheetState()
+    }
+
+    fun saveNote(title: String, summary: String, sourceType: String, sourceRef: String? = null) {
+        viewModelScope.launch {
+            val res = firestoreRepository.addNote(
+                userId = currentUserId,
+                title = title,
+                summary = summary,
+                sourceType = sourceType,
+                sourceRef = sourceRef,
+            )
+            if (res.isSuccess) {
+                _snackbarMessage.value = "Eslatma saqlandi"
+            } else {
+                _snackbarMessage.value = res.exceptionOrNull()?.localizedMessage ?: "Saqlab bo'lmadi"
+            }
+        }
+    }
+
+    fun deleteNote(noteId: String) {
+        viewModelScope.launch {
+            val res = firestoreRepository.deleteNote(currentUserId, noteId)
+            if (res.isFailure) {
+                _snackbarMessage.value = res.exceptionOrNull()?.localizedMessage ?: "O'chirib bo'lmadi"
+            }
+        }
+    }
+
+    // --- DRIVE FILE DOWNLOAD & ACTUAL FILE SHARE ---
+
+    fun downloadDriveFile(context: Context, file: DriveFileItem) {
+        val token = _workspaceToken.value ?: run {
+            _needsWorkspaceConsent.value = true
+            _snackbarMessage.value = "Avval Google Workspace-ga ruxsat bering."
+            return
+        }
+        if (_activeFileTransferId.value != null) return
+
+        val appContext = context.applicationContext
+        viewModelScope.launch {
+            _activeFileTransferId.value = file.id
+            _snackbarMessage.value = if (file.isFolder) {
+                "'${file.name}' papkasi arxivlanib yuklanmoqda..."
+            } else {
+                "'${file.name}' yuklab olinmoqda..."
+            }
+            try {
+                val (bytes, mime, resolvedName) = workspaceApi.downloadDriveFileForLocalUse(token, file)
+                val saveRes = DriveFileActions.saveToDeviceDownloads(appContext, bytes, resolvedName, mime)
+                saveRes.onSuccess { msg ->
+                    _snackbarMessage.value = msg
+                }.onFailure { err ->
+                    _snackbarMessage.value = err.localizedMessage ?: "Faylni saqlashda xatolik."
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: WorkspaceUnauthorizedException) {
+                _workspaceToken.value = null
+                _needsWorkspaceConsent.value = true
+                _snackbarMessage.value = e.message ?: "Ruxsat yangilanishi kerak."
+            } catch (e: WorkspaceApiDisabledException) {
+                _driveError.value = WorkspaceErrorState(e.message ?: "Drive API o'chirilgan.", e.activationUrl)
+                _snackbarMessage.value = e.message
+            } catch (e: Exception) {
+                _snackbarMessage.value = e.localizedMessage ?: "Yuklab olishda xatolik yuz berdi."
+            } finally {
+                _activeFileTransferId.value = null
+            }
+        }
+    }
+
+    fun shareDriveFile(context: Context, file: DriveFileItem) {
+        val token = _workspaceToken.value ?: run {
+            _needsWorkspaceConsent.value = true
+            _snackbarMessage.value = "Avval Google Workspace-ga ruxsat bering."
+            return
+        }
+        if (_activeFileTransferId.value != null) return
+
+        val appContext = context.applicationContext
+        viewModelScope.launch {
+            _activeFileTransferId.value = file.id
+            _snackbarMessage.value = if (file.isFolder) {
+                "'${file.name}' papkasi ulashish uchun tayyorlanmoqda..."
+            } else {
+                "'${file.name}' ulashish uchun tayyorlanmoqda..."
+            }
+            try {
+                val (bytes, mime, resolvedName) = workspaceApi.downloadDriveFileForLocalUse(token, file)
+                val uriRes = DriveFileActions.prepareShareFileUri(appContext, bytes, resolvedName, mime)
+                uriRes.onSuccess { (fileUri, safeName) ->
+                    _shareFileEvents.emit(
+                        ShareFileRequest(
+                            uri = fileUri,
+                            mimeType = mime,
+                            fileName = safeName,
+                        )
+                    )
+                }.onFailure { err ->
+                    _snackbarMessage.value = err.localizedMessage ?: "Faylni ulashishga tayyorlab bo'lmadi."
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: WorkspaceUnauthorizedException) {
+                _workspaceToken.value = null
+                _needsWorkspaceConsent.value = true
+                _snackbarMessage.value = e.message ?: "Ruxsat yangilanishi kerak."
+            } catch (e: WorkspaceApiDisabledException) {
+                _driveError.value = WorkspaceErrorState(e.message ?: "Drive API o'chirilgan.", e.activationUrl)
+                _snackbarMessage.value = e.message
+            } catch (e: Exception) {
+                _snackbarMessage.value = e.localizedMessage ?: "Ulashishda xatolik yuz berdi."
+            } finally {
+                _activeFileTransferId.value = null
+            }
+        }
+    }
+
+    // --- FORMATTING HELPERS ---
+
+    private fun formatContactsContext(list: List<ContactItem>): String {
+        if (list.isEmpty()) return "Contacts: No matching contacts found."
+        return "Contacts found (${list.size}):\n" + list.take(15).joinToString("\n") { c ->
+            "- ${c.displayName} | Email: ${c.email ?: "-"} | Tel: ${c.phone ?: "-"} | Ish: ${c.organization ?: "-"}"
+        }
+    }
+
+    private fun formatGmailContext(list: List<GmailMessageItem>, translateTo: String): String {
+        if (list.isEmpty()) return "Gmail: No matching emails found."
+        val translateNote = if (translateTo.isNotBlank()) " (User requested translation to: $translateTo)" else ""
+        return "Gmail messages (${list.size})$translateNote:\n" + list.joinToString("\n---\n") { m ->
+            "Subject: ${m.subject}\nFrom: ${m.from}\nDate: ${m.date}\nBody: ${m.body.take(1800)}"
+        }
+    }
+
+    private fun formatDriveContext(list: List<DriveFileItem>): String {
+        if (list.isEmpty()) return "Google Drive: No matching files or folders found."
+        return "Google Drive items found (${list.size}) — interactive cards with Ulashish, Tahlil qilish, Yuklash (and Ochish for folders) buttons are attached directly to this chat reply:\n" +
+            list.joinToString("\n") { f ->
+                val kind = if (f.isFolder) "Papka" else "Fayl"
+                "- [$kind] ${f.name} | Type: ${f.mimeType} | Size: ${f.sizeBytes} bytes | Modified: ${f.modifiedTime}"
+            }
+    }
+
+    private fun formatCalendarContext(list: List<CalendarEventItem>): String {
+        if (list.isEmpty()) return "Google Calendar: No events scheduled for this period."
+        return "Google Calendar events (${list.size}):\n" + list.joinToString("\n") { e ->
+            "- ${e.summary} (${e.startDisplay}${if (e.endDisplay.isNotBlank()) " - ${e.endDisplay}" else ""})" +
+                (e.location?.let { " | Joy: $it" } ?: "") +
+                (e.description?.let { " | Izoh: ${it.take(200)}" } ?: "")
+        }
+    }
+
+    private fun formatWeatherContext(w: WeatherInfo): String {
+        val days = w.dailyForecast.joinToString("\n") { d ->
+            "  * ${d.date}: ${d.minTempC.toInt()}°C .. ${d.maxTempC.toInt()}°C (${d.conditionText})"
+        }
+        return """
+            Weather for ${w.cityName}${w.country?.let { ", $it" } ?: ""}:
+            Current: ${w.temperatureC}°C (feels like ${w.feelsLikeC}°C), ${w.conditionText}
+            Humidity: ${w.humidityPercent}%, Wind: ${w.windKmh} km/h
+            Forecast:
+            $days
+        """.trimIndent()
+    }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Shaftoli Agent",
+  "description": "Shaftoli Agent — Google Workspace (Gmail, Drive, Calendar, Contacts), ovozli qidiruv, fayl yuklash/ulashish va multimodal AI tahlil yordamchisi.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

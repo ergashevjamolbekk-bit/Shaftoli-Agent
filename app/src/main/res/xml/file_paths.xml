@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <cache-path
+        name="shared_drive_files"
+        path="shared_files/" />
+    <external-files-path
+        name="downloaded_drive_files"
+        path="Download/" />
+</paths>

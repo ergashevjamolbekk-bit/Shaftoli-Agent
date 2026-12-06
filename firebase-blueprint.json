@@ -1,0 +1,143 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated user profile and assistant preferences.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the user."
+        },
+        "displayName": {
+          "type": "string",
+          "description": "User display name."
+        },
+        "email": {
+          "type": "string",
+          "description": "User Google email address."
+        },
+        "photoUrl": {
+          "type": "string",
+          "description": "Optional profile photo URL."
+        },
+        "preferredCity": {
+          "type": "string",
+          "description": "Preferred city for weather forecasts."
+        },
+        "preferredLanguage": {
+          "type": "string",
+          "enum": ["uz", "en", "ru"],
+          "description": "Preferred assistant language code."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when profile was created (FieldValue.serverTimestamp())."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when profile was updated (FieldValue.serverTimestamp())."
+        }
+      },
+      "required": ["userId", "displayName", "email", "preferredCity", "preferredLanguage", "createdAt", "updatedAt"]
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "Conversation turn between the user and the AI Workspace agent.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the conversation owner."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["user", "model"],
+          "description": "Speaker role."
+        },
+        "content": {
+          "type": "string",
+          "description": "Message text content."
+        },
+        "toolSummary": {
+          "type": "string",
+          "description": "Optional summary of Workspace or Weather tools executed."
+        },
+        "attachmentTitle": {
+          "type": "string",
+          "description": "Optional Drive file or email title analyzed in this turn."
+        },
+        "attachedFilesJson": {
+          "type": "string",
+          "description": "Optional JSON metadata list of Drive files delivered inside this chat turn."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when message was created (FieldValue.serverTimestamp())."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when message was updated (FieldValue.serverTimestamp())."
+        }
+      },
+      "required": ["userId", "role", "content", "createdAt", "updatedAt"]
+    },
+    "WorkspaceNote": {
+      "title": "WorkspaceNote",
+      "description": "Saved AI summary, translation, file analysis, or topic explanation.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "title": {
+          "type": "string",
+          "description": "Short title for the saved insight."
+        },
+        "summary": {
+          "type": "string",
+          "description": "Full AI-generated summary, translation, or explanation."
+        },
+        "sourceType": {
+          "type": "string",
+          "enum": ["gmail", "drive", "calendar", "contacts", "weather", "topic"],
+          "description": "Originating source type."
+        },
+        "sourceRef": {
+          "type": "string",
+          "description": "Optional reference identifier or filename."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when note was created (FieldValue.serverTimestamp())."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when note was updated (FieldValue.serverTimestamp())."
+        }
+      },
+      "required": ["userId", "title", "summary", "sourceType", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Per-user profile and Workspace AI preferences."
+    },
+    "/users/{userId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessage" },
+      "description": "Per-user AI agent conversation history."
+    },
+    "/users/{userId}/workspace_notes/{noteId}": {
+      "schema": { "$ref": "#/entities/WorkspaceNote" },
+      "description": "Per-user saved AI summaries, file analyses, and topic explanations."
+    }
+  }
+}
