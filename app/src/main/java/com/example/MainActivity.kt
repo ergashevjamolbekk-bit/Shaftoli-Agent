@@ -20,9 +20,11 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Cloud
+import androidx.compose.material.icons.filled.SmartToy
 import androidx.compose.material.icons.filled.Workspaces
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Cloud
+import androidx.compose.material.icons.outlined.SmartToy
 import androidx.compose.material.icons.outlined.Workspaces
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
@@ -67,6 +69,7 @@ import com.example.ui.screens.AgentChatScreen
 import com.example.ui.screens.AnalysisBottomSheet
 import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.SplashVideoScreen
+import com.example.ui.screens.TelegramBotScreen
 import com.example.ui.screens.WeatherAndProfileScreen
 import com.example.ui.screens.WorkspaceHubScreen
 import com.example.ui.screens.signOutFromGoogle
@@ -289,6 +292,7 @@ private fun AuthenticatedWorkspaceShell(firebaseUser: FirebaseUser) {
         Triple("AI Agent", Icons.Filled.AutoAwesome, Icons.Outlined.AutoAwesome),
         Triple("Workspace", Icons.Filled.Workspaces, Icons.Outlined.Workspaces),
         Triple("Ob-havo", Icons.Filled.Cloud, Icons.Outlined.Cloud),
+        Triple("TG Bot", Icons.Filled.SmartToy, Icons.Outlined.SmartToy),
     )
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
@@ -441,7 +445,7 @@ private fun AuthenticatedWorkspaceShell(firebaseUser: FirebaseUser) {
                             },
                         )
 
-                        else -> WeatherAndProfileScreen(
+                        2 -> WeatherAndProfileScreen(
                             firebaseUser = firebaseUser,
                             profileState = profileState,
                             notesState = notesState,
@@ -461,6 +465,10 @@ private fun AuthenticatedWorkspaceShell(firebaseUser: FirebaseUser) {
                             onConnectWorkspace = { requestWorkspaceAuthorization() },
                             onDeleteNote = { viewModel.deleteNote(it) },
                             onSignOut = { signOutFromGoogle(credentialManager, scope) },
+                        )
+
+                        else -> TelegramBotScreen(
+                            onShowMessage = { msg -> viewModel.showMessage(msg) },
                         )
                     }
                 }

@@ -589,6 +589,64 @@ class WorkspaceAiAgent {
         )
     }
 
+    suspend fun generateTelegramReply(
+        senderName: String,
+        incomingText: String,
+        chatHistory: List<Pair<String, String>>,
+        botPersonaPrompt: String,
+        isBusinessAccountChat: Boolean,
+        languageCode: String = "uz",
+    ): String {
+        val sysPrompt = buildString {
+            appendLine("You are an AI assistant replying on Telegram.")
+            if (isBusinessAccountChat) {
+                appendLine("You are connected to the user's personal Telegram account via Telegram Business mode and replying politely on their behalf.")
+            } else {
+                appendLine("You are chatting directly with a Telegram user as an intelligent Telegram bot.")
+            }
+            if (botPersonaPrompt.isNotBlank()) {
+                appendLine("\nOwner instructions & persona:")
+                appendLine(botPersonaPrompt.trim())
+            }
+            appendLine("\nRules:")
+            appendLine("- Reply naturally in the same language the user writes in (default to ${languageDisplayName(languageCode)}).")
+            appendLine("- Keep replies conversational, helpful, clear, and concise (suitable for Telegram chat).")
+            appendLine("- Do NOT claim you executed device actions or accessed private files unless explicitly stated in the owner instructions.")
+        }
+
+        val primary = Firebase.ai.generativeModel(
+            modelName = PRIMARY_MODEL,
+            generationConfig = generationConfig {
+                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.LOW }
+            },
+            systemInstruction = content { text(sysPrompt) },
+        )
+        val fallback = Firebase.ai.generativeModel(
+            modelName = FALLBACK_MODEL,
+            generationConfig = generationConfig {
+                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.MINIMAL }
+            },
+            systemInstruction = content { text(sysPrompt) },
+        )
+
+        val historyContents = chatHistory.takeLast(8).map { (role, text) ->
+            content(if (role == "model") "model" else "user") {
+                text(text.take(2500))
+            }
+        }
+        val prompt = "Foydalanuvchi ($senderName): ${incomingText.take(3500)}"
+
+        val reply = runWithFallback(primary, fallback) { model ->
+            val sb = StringBuilder()
+            val chat = model.startChat(history = historyContents)
+            chat.sendMessageStream(prompt).collect { chunk ->
+                sb.append(chunk.text.orEmpty())
+            }
+            sb.toString().trim()
+        }
+        return reply.ifBlank { "Assalomu alaykum! Xabaringizni oldim, hozircha javob bera olmadim." }
+    }
+
     private fun extractReadableDocumentText(bytes: ByteArray, mimeType: String): String {
         val isZipHeader = bytes.size >= 4 &&
             bytes[0] == 0x50.toByte() && bytes[1] == 0x4B.toByte() &&
