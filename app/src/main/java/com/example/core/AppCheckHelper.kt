@@ -19,7 +19,11 @@ private const val RECAPTCHA_SITE_KEY_RES = "recaptcha_site_key"
 private const val HARNESS_META_PREFS = "appcheck_harness_meta"
 private const val HAS_HARNESS_TOKEN_PREFIX = "has_harness_token_"
 
+@Volatile
+private var appCheckConfigured = false
+
 fun configureAppCheck(context: Context, intent: Intent?) {
+    if (appCheckConfigured) return
     try {
         if (FirebaseApp.getApps(context).isEmpty()) {
             FirebaseApp.initializeApp(context)
@@ -79,6 +83,7 @@ fun configureAppCheck(context: Context, intent: Intent?) {
                 Log.e(TAG, "recaptcha_site_key string resource not found or blank.")
             }
         }
+        appCheckConfigured = true
     } catch (e: Exception) {
         Log.e(TAG, "Failed to initialize Firebase App Check", e)
     }

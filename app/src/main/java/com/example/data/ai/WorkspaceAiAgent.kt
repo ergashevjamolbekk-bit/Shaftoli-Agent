@@ -591,18 +591,19 @@ class WorkspaceAiAgent {
 
     suspend fun generateTelegramReply(
         senderName: String,
+        chatTitle: String,
+        isGroupChat: Boolean,
         incomingText: String,
         chatHistory: List<Pair<String, String>>,
         botPersonaPrompt: String,
-        isBusinessAccountChat: Boolean,
         languageCode: String = "uz",
     ): String {
         val sysPrompt = buildString {
-            appendLine("You are an AI assistant replying on Telegram.")
-            if (isBusinessAccountChat) {
-                appendLine("You are connected to the user's personal Telegram account via Telegram Business mode and replying politely on their behalf.")
+            appendLine("You are an AI assistant auto-replying inside Telegram chats.")
+            if (isGroupChat) {
+                appendLine("You are replying in a Telegram group chat named '$chatTitle' to user '$senderName'.")
             } else {
-                appendLine("You are chatting directly with a Telegram user as an intelligent Telegram bot.")
+                appendLine("You are chatting 1-on-1 with Telegram user '$senderName'.")
             }
             if (botPersonaPrompt.isNotBlank()) {
                 appendLine("\nOwner instructions & persona:")
@@ -636,7 +637,7 @@ class WorkspaceAiAgent {
         }
         val prompt = "Foydalanuvchi ($senderName): ${incomingText.take(3500)}"
 
-        val reply = runWithFallback(primary, fallback) { model ->
+        suspend fun askModel(model: GenerativeModel, timeoutMs: Long): String = withTimeout(timeoutMs) {
             val sb = StringBuilder()
             val chat = model.startChat(history = historyContents)
             chat.sendMessageStream(prompt).collect { chunk ->
@@ -644,6 +645,21 @@ class WorkspaceAiAgent {
             }
             sb.toString().trim()
         }
+
+        val reply = try {
+            askModel(primary, PRIMARY_TIMEOUT_MS)
+        } catch (e: CancellationException) {
+            if (e is TimeoutCancellationException) {
+                Log.w(TAG, "Primary Telegram model timed out; using fallback")
+                askModel(fallback, FALLBACK_TIMEOUT_MS)
+            } else {
+                throw e
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Primary Telegram model failed (${e.message}); retrying fallback model")
+            askModel(fallback, FALLBACK_TIMEOUT_MS)
+        }
+
         return reply.ifBlank { "Assalomu alaykum! Xabaringizni oldim, hozircha javob bera olmadim." }
     }
 

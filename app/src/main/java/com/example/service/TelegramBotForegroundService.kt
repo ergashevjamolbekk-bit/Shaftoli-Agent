@@ -33,13 +33,14 @@ class TelegramBotForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP_BOT) {
             TelegramBotController.stopBot(applicationContext)
+            stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return START_NOT_STICKY
         }
 
         val initialNotification = buildNotification(
             title = "Telegram AI Bot faol",
-            text = "Xabarlar kutilmoqda...",
+            text = "Chatlar kuzatilmoqda...",
         )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
@@ -51,7 +52,7 @@ class TelegramBotForegroundService : Service() {
             startForeground(NOTIFICATION_ID, initialNotification)
         }
 
-        TelegramBotController.startPollingLoopFromService(
+        TelegramBotController.attachServiceAndEnsurePolling(
             serviceContext = applicationContext,
             onNotificationUpdate = { title, text ->
                 val nm = getSystemService(NOTIFICATION_SERVICE) as? NotificationManager
@@ -80,7 +81,7 @@ class TelegramBotForegroundService : Service() {
                     "Telegram AI Bot",
                     NotificationManager.IMPORTANCE_LOW,
                 ).apply {
-                    description = "Telegram akkaunt va bot chatlariga AI javob berish xizmati"
+                    description = "Telegram chatlarga avtomatik AI javob berish xizmati"
                 }
                 nm.createNotificationChannel(channel)
             }

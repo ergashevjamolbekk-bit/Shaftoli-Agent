@@ -21,6 +21,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -28,24 +30,37 @@ import java.util.concurrent.ConcurrentHashMap
 
 data class TelegramBotConfig(
     val botToken: String = "",
-    val personaPrompt: String = "Men foydalanuvchining shaxsiy Telegram AI yordamchisiman. Savollarga o'zbek tilida aniq, samimiy va foydali javob beraman.",
-    val replyMode: String = "all", // "all", "business_only", "bot_only"
+    val personaPrompt: String = "Men foydalanuvchining Telegram chatlariga avtomatik javob beruvchi AI yordamchisiman. Savollarga o'zbek tilida aniq, samimiy va foydali javob beraman.",
+    val replyMode: String = "all", // "all", "private_only", "group_only"
     val autoReplyEnabled: Boolean = true,
     val botName: String = "",
     val botUsername: String = "",
-    val canConnectToBusiness: Boolean = false,
+    val canReadAllGroupMessages: Boolean = false,
 )
 
 data class TelegramChatLogItem(
     val id: String,
     val chatId: Long,
+    val chatTitle: String,
     val senderName: String,
     val senderUsername: String?,
     val userMessage: String,
     val aiReply: String,
-    val isBusinessChat: Boolean,
+    val isGroupChat: Boolean,
     val timestampText: String,
     val error: String? = null,
+)
+
+data class TelegramChatThreadSummary(
+    val chatId: Long,
+    val chatTitle: String,
+    val senderUsername: String?,
+    val isGroupChat: Boolean,
+    val lastUserMessage: String,
+    val lastAiReply: String,
+    val lastTimestampText: String,
+    val messageCount: Int,
+    val lastError: String? = null,
 )
 
 data class TelegramBotUiState(
@@ -55,7 +70,7 @@ data class TelegramBotUiState(
     val statusText: String = "To'xtatilgan",
     val lastError: String? = null,
     val repliedCount: Int = 0,
-    val activeBusinessConnections: Int = 0,
+    val activeChats: List<TelegramChatThreadSummary> = emptyList(),
     val logs: List<TelegramChatLogItem> = emptyList(),
 )
 
@@ -68,8 +83,9 @@ object TelegramBotController {
     private const val KEY_AUTO_REPLY = "auto_reply"
     private const val KEY_BOT_NAME = "bot_name"
     private const val KEY_BOT_USERNAME = "bot_username"
-    private const val KEY_CAN_BUSINESS = "can_business"
-    private const val KEY_OFFSET = "last_update_offset"
+    private const val KEY_CAN_READ_GROUPS = "can_read_groups"
+    private const val KEY_REPLIED_COUNT = "replied_count"
+    private const val KEY_LOGS_JSON = "chat_logs_json"
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val api = TelegramBotApiClient()
@@ -77,29 +93,55 @@ object TelegramBotController {
     private val chatHistories = ConcurrentHashMap<Long, MutableList<Pair<String, String>>>()
 
     private var pollingJob: Job? = null
+    private var activePollingToken: String? = null
+
+    @Volatile
+    private var notificationUpdater: ((title: String, text: String) -> Unit)? = null
+
+    @Volatile
+    private var fatalStopCallback: (() -> Unit)? = null
+
     @Volatile
     private var initialized = false
 
     private val _uiState = MutableStateFlow(TelegramBotUiState())
     val uiState: StateFlow<TelegramBotUiState> = _uiState.asStateFlow()
 
+    private fun normalizeReplyMode(raw: String?): String = when (raw) {
+        "private_only", "group_only", "all" -> raw
+        else -> "all"
+    }
+
+    private fun offsetKeyForToken(token: String): String {
+        val botId = token.trim().substringBefore(":").filter { it.isDigit() }.ifBlank { "default" }
+        return "last_update_offset_$botId"
+    }
+
     fun init(context: Context) {
         if (initialized) return
         val appCtx = context.applicationContext
         val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val savedReplyMode = normalizeReplyMode(prefs.getString(KEY_REPLY_MODE, "all"))
         val loaded = TelegramBotConfig(
             botToken = prefs.getString(KEY_TOKEN, "") ?: "",
             personaPrompt = prefs.getString(
                 KEY_PERSONA,
-                "Men foydalanuvchining shaxsiy Telegram AI yordamchisiman. Savollarga o'zbek tilida aniq, samimiy va foydali javob beraman."
+                "Men foydalanuvchining Telegram chatlariga avtomatik javob beruvchi AI yordamchisiman. Savollarga o'zbek tilida aniq, samimiy va foydali javob beraman."
             ) ?: "",
-            replyMode = prefs.getString(KEY_REPLY_MODE, "all") ?: "all",
+            replyMode = savedReplyMode,
             autoReplyEnabled = prefs.getBoolean(KEY_AUTO_REPLY, true),
             botName = prefs.getString(KEY_BOT_NAME, "") ?: "",
             botUsername = prefs.getString(KEY_BOT_USERNAME, "") ?: "",
-            canConnectToBusiness = prefs.getBoolean(KEY_CAN_BUSINESS, false),
+            canReadAllGroupMessages = prefs.getBoolean(KEY_CAN_READ_GROUPS, false),
         )
-        _uiState.value = _uiState.value.copy(config = loaded)
+        val restoredLogs = loadLogsFromPrefs(prefs)
+        val restoredCount = prefs.getInt(KEY_REPLIED_COUNT, restoredLogs.count { it.error == null && it.aiReply.isNotBlank() })
+        _uiState.value = _uiState.value.copy(
+            config = loaded,
+            repliedCount = restoredCount,
+            logs = restoredLogs,
+            activeChats = buildThreadSummaries(restoredLogs),
+        )
         initialized = true
     }
 
@@ -116,7 +158,7 @@ object TelegramBotController {
         val updated = cur.copy(
             botToken = botToken?.trim() ?: cur.botToken,
             personaPrompt = personaPrompt ?: cur.personaPrompt,
-            replyMode = replyMode ?: cur.replyMode,
+            replyMode = replyMode?.let { normalizeReplyMode(it) } ?: cur.replyMode,
             autoReplyEnabled = autoReplyEnabled ?: cur.autoReplyEnabled,
         )
         saveConfigToPrefs(appCtx, updated)
@@ -131,7 +173,7 @@ object TelegramBotController {
             .putBoolean(KEY_AUTO_REPLY, cfg.autoReplyEnabled)
             .putString(KEY_BOT_NAME, cfg.botName)
             .putString(KEY_BOT_USERNAME, cfg.botUsername)
-            .putBoolean(KEY_CAN_BUSINESS, cfg.canConnectToBusiness)
+            .putBoolean(KEY_CAN_READ_GROUPS, cfg.canReadAllGroupMessages)
             .apply()
     }
 
@@ -157,14 +199,10 @@ object TelegramBotController {
                 val updated = _uiState.value.config.copy(
                     botName = info.firstName,
                     botUsername = info.username,
-                    canConnectToBusiness = info.canConnectToBusiness,
+                    canReadAllGroupMessages = info.canReadAllGroupMessages,
                 )
                 saveConfigToPrefs(appCtx, updated)
-                val msg = if (info.canConnectToBusiness) {
-                    "@${info.username} ulandi (Business rejimi yoqilgan!)"
-                } else {
-                    "@${info.username} ulandi!"
-                }
+                val msg = "@${info.username} muvaffaqiyatli ulandi!"
                 _uiState.value = _uiState.value.copy(
                     config = updated,
                     isTestingConnection = false,
@@ -195,10 +233,20 @@ object TelegramBotController {
             _uiState.value = _uiState.value.copy(lastError = msg)
             return Result.failure(IllegalArgumentException(msg))
         }
-        val intent = Intent(appCtx, TelegramBotForegroundService::class.java).apply {
-            action = TelegramBotForegroundService.ACTION_START_BOT
+
+        // Always start polling immediately in controller scope so device service throttling cannot block replies.
+        ensurePollingLoop(appCtx)
+
+        // Also start foreground service so polling stays alive in background.
+        runCatching {
+            val intent = Intent(appCtx, TelegramBotForegroundService::class.java).apply {
+                action = TelegramBotForegroundService.ACTION_START_BOT
+            }
+            ContextCompat.startForegroundService(appCtx, intent)
+        }.onFailure { err ->
+            Log.w(TAG, "Foreground service start warning: ${err.message}")
         }
-        ContextCompat.startForegroundService(appCtx, intent)
+
         return Result.success(Unit)
     }
 
@@ -207,6 +255,9 @@ object TelegramBotController {
         val appCtx = context.applicationContext
         pollingJob?.cancel()
         pollingJob = null
+        activePollingToken = null
+        notificationUpdater = null
+        fatalStopCallback = null
         _uiState.value = _uiState.value.copy(
             isRunning = false,
             statusText = "To'xtatilgan",
@@ -217,24 +268,56 @@ object TelegramBotController {
         runCatching { appCtx.stopService(stopIntent) }
     }
 
-    fun clearLogs() {
+    fun clearLogs(context: Context? = null) {
         chatHistories.clear()
-        _uiState.value = _uiState.value.copy(logs = emptyList(), lastError = null)
+        _uiState.value = _uiState.value.copy(
+            logs = emptyList(),
+            activeChats = emptyList(),
+            repliedCount = 0,
+            lastError = null,
+        )
+        context?.applicationContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)?.edit()
+            ?.remove(KEY_LOGS_JSON)
+            ?.putInt(KEY_REPLIED_COUNT, 0)
+            ?.apply()
     }
 
-    fun startPollingLoopFromService(
+    fun attachServiceAndEnsurePolling(
         serviceContext: Context,
         onNotificationUpdate: (title: String, text: String) -> Unit,
         onFatalStop: () -> Unit,
     ) {
         init(serviceContext)
-        val appCtx = serviceContext.applicationContext
-        configureAppCheck(appCtx, null)
+        notificationUpdater = onNotificationUpdate
+        fatalStopCallback = onFatalStop
+        ensurePollingLoop(serviceContext.applicationContext)
 
+        val state = _uiState.value
+        val botLabel = state.config.botUsername.takeIf { it.isNotBlank() }?.let { "@$it" } ?: "Telegram AI Bot"
+        if (state.isRunning) {
+            onNotificationUpdate(
+                "Telegram AI Bot faol ($botLabel)",
+                "Chatlar kuzatilmoqda • Javoblar: ${state.repliedCount}",
+            )
+        }
+    }
+
+    private fun ensurePollingLoop(appCtx: Context) {
+        val tokenSnapshot = _uiState.value.config.botToken.trim()
+        if (tokenSnapshot.isBlank() || !tokenSnapshot.contains(":")) return
+
+        if (pollingJob?.isActive == true && activePollingToken == tokenSnapshot) {
+            return
+        }
+
+        configureAppCheck(appCtx, null)
         pollingJob?.cancel()
+        activePollingToken = tokenSnapshot
+
         pollingJob = scope.launch {
             val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            var offset = prefs.getLong(KEY_OFFSET, 0L)
+            val offsetKey = offsetKeyForToken(tokenSnapshot)
+            var offset = prefs.getLong(offsetKey, 0L)
 
             _uiState.value = _uiState.value.copy(
                 isRunning = true,
@@ -243,51 +326,47 @@ object TelegramBotController {
             )
 
             try {
-                val initialToken = _uiState.value.config.botToken.trim()
-                val me = api.getMe(initialToken)
+                val me = api.getMe(tokenSnapshot)
                 val syncedConfig = _uiState.value.config.copy(
                     botName = me.firstName,
                     botUsername = me.username,
-                    canConnectToBusiness = me.canConnectToBusiness,
+                    canReadAllGroupMessages = me.canReadAllGroupMessages,
                 )
                 saveConfigToPrefs(appCtx, syncedConfig)
-                runCatching { api.deleteWebhook(initialToken, dropPendingUpdates = false) }
+
+                // Delete any leftover webhook so getUpdates receives every chat message cleanly.
+                runCatching { api.deleteWebhook(tokenSnapshot, dropPendingUpdates = false) }
+                    .onFailure { Log.w(TAG, "deleteWebhook warning: ${it.message}") }
 
                 _uiState.value = _uiState.value.copy(
                     config = syncedConfig,
                     isRunning = true,
-                    statusText = "Faol (@${me.username}) — Xabarlar kutilmoqda",
+                    statusText = "Faol (@${me.username}) — Chatlar kuzatilmoqda",
                     lastError = null,
                 )
-                onNotificationUpdate(
+                notificationUpdater?.invoke(
                     "Telegram AI Bot faol (@${me.username})",
-                    "Xabarlar kutilmoqda • Javoblar: ${_uiState.value.repliedCount}"
+                    "Chatlar kuzatilmoqda • Javoblar: ${_uiState.value.repliedCount}",
                 )
 
                 while (isActive) {
-                    val cfg = _uiState.value.config
-                    val token = cfg.botToken.trim()
-                    if (token.isBlank()) break
+                    val currentToken = _uiState.value.config.botToken.trim()
+                    if (currentToken.isBlank() || currentToken != tokenSnapshot) break
 
                     try {
-                        val batch = api.getUpdates(token, offset = offset, timeoutSeconds = 20)
+                        val batch = api.getUpdates(currentToken, offset = offset, timeoutSeconds = 20)
                         if (batch.nextOffset > offset) {
                             offset = batch.nextOffset
-                            prefs.edit().putLong(KEY_OFFSET, offset).apply()
-                        }
-                        if (batch.activeBusinessConnections > 0) {
-                            _uiState.value = _uiState.value.copy(
-                                activeBusinessConnections = batch.activeBusinessConnections
-                            )
+                            prefs.edit().putLong(offsetKey, offset).apply()
                         }
 
                         for (item in batch.messages) {
                             if (!isActive) break
-                            handleIncomingUpdate(
-                                token = token,
+                            handleIncomingChatUpdate(
+                                appCtx = appCtx,
+                                token = currentToken,
                                 cfg = _uiState.value.config,
                                 item = item,
-                                onNotificationUpdate = onNotificationUpdate,
                             )
                         }
                     } catch (e: CancellationException) {
@@ -299,12 +378,13 @@ object TelegramBotController {
                             statusText = "Token xatoligi",
                             lastError = e.message,
                         )
-                        onFatalStop()
+                        activePollingToken = null
+                        fatalStopCallback?.invoke()
                         return@launch
                     } catch (e: TelegramBotConflictException) {
                         Log.w(TAG, "Polling conflict: ${e.message}")
                         _uiState.value = _uiState.value.copy(
-                            statusText = "Qayta ulanilmoqda (conflict)...",
+                            statusText = "Qayta ulanilmoqda (boshqa sessiya bilan to'qnashuv)...",
                             lastError = e.message,
                         )
                         delay(3500)
@@ -326,70 +406,89 @@ object TelegramBotController {
                     statusText = "Ishga tushmadi",
                     lastError = e.localizedMessage ?: "Telegram botni ishga tushirib bo'lmadi.",
                 )
-                onFatalStop()
+                activePollingToken = null
+                fatalStopCallback?.invoke()
             }
         }
     }
 
-    private suspend fun handleIncomingUpdate(
+    private suspend fun handleIncomingChatUpdate(
+        appCtx: Context,
         token: String,
         cfg: TelegramBotConfig,
         item: TelegramUpdateItem,
-        onNotificationUpdate: (title: String, text: String) -> Unit,
     ) {
-        val isBusiness = item.businessConnectionId != null
         when (cfg.replyMode) {
-            "business_only" -> if (!isBusiness) return
-            "bot_only" -> if (isBusiness) return
+            "private_only" -> if (item.isGroupChat) return
+            "group_only" -> if (!item.isGroupChat) return
         }
 
-        val timeStr = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+        val timeStr = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(item.timestampSec * 1000L))
+        val replyMsgId = if (item.isGroupChat) item.messageId else null
 
-        // Handle slash commands in normal bot chat
-        if (!isBusiness && item.text.startsWith("/")) {
-            val cmd = item.text.substringBefore(" ").lowercase(Locale.ROOT)
+        if (item.text.startsWith("/")) {
+            val cmd = item.text
+                .substringBefore(" ")
+                .substringBefore("@")
+                .lowercase(Locale.ROOT)
             when (cmd) {
                 "/clear" -> {
                     chatHistories.remove(item.chatId)
                     val reply = "Suhbat xotirasi tozalandi. Yangi savolingizni yozishingiz mumkin!"
-                    runCatching { api.sendMessage(token, item.chatId, reply, item.messageId, null) }
-                    appendLog(item, reply, isBusiness = false, timeStr = timeStr)
+                    val sendRes = runCatching { api.sendMessage(token, item.chatId, reply, replyMsgId) }
+                    recordChatInteraction(
+                        appCtx = appCtx,
+                        item = item,
+                        aiReply = reply,
+                        timeStr = timeStr,
+                        error = sendRes.exceptionOrNull()?.localizedMessage,
+                        countAsReply = sendRes.isSuccess,
+                    )
                     return
                 }
                 "/start", "/help" -> {
-                    val reply = "Assalomu alaykum, ${item.senderName}! Men sun'iy intellekt yordamchisiman. Menga istalgan savolingizni yozing — darhol javob beraman. Xotirani tozalash uchun /clear buyrug'idan foydalaning."
-                    runCatching { api.sendMessage(token, item.chatId, reply, item.messageId, null) }
-                    appendLog(item, reply, isBusiness = false, timeStr = timeStr)
+                    val reply = "Assalomu alaykum, ${item.senderName}! Men chatlarga avtomatik javob beruvchi AI botman. Savolingizni yozing — darhol javob beraman. Xotirani tozalash uchun /clear buyrug'idan foydalaning."
+                    val sendRes = runCatching { api.sendMessage(token, item.chatId, reply, replyMsgId) }
+                    recordChatInteraction(
+                        appCtx = appCtx,
+                        item = item,
+                        aiReply = reply,
+                        timeStr = timeStr,
+                        error = sendRes.exceptionOrNull()?.localizedMessage,
+                        countAsReply = sendRes.isSuccess,
+                    )
                     return
                 }
             }
         }
 
         if (!cfg.autoReplyEnabled) {
-            appendLog(
+            recordChatInteraction(
+                appCtx = appCtx,
                 item = item,
-                aiReply = "(Avtomatik javob o'chirilgan — faqat qayd etildi)",
-                isBusiness = isBusiness,
+                aiReply = "(Avtomatik javob o'chirilgan — faqat ilovada ko'rsatildi)",
                 timeStr = timeStr,
+                countAsReply = false,
             )
             return
         }
 
         _uiState.value = _uiState.value.copy(
-            statusText = "${item.senderName} uchun AI javob yozmoqda..."
+            statusText = "${item.chatTitle} chatiga AI javob yozmoqda..."
         )
 
         try {
-            api.sendChatAction(token, item.chatId, "typing", item.businessConnectionId)
+            api.sendChatAction(token, item.chatId, "typing")
             val history = chatHistories.getOrPut(item.chatId) { mutableListOf() }
             val snapshotHistory = synchronized(history) { history.toList() }
 
             val aiReply = aiAgent.generateTelegramReply(
                 senderName = item.senderName,
+                chatTitle = item.chatTitle,
+                isGroupChat = item.isGroupChat,
                 incomingText = item.text,
                 chatHistory = snapshotHistory,
                 botPersonaPrompt = cfg.personaPrompt,
-                isBusinessAccountChat = isBusiness,
                 languageCode = "uz",
             )
 
@@ -397,8 +496,7 @@ object TelegramBotController {
                 botToken = token,
                 chatId = item.chatId,
                 text = aiReply,
-                replyToMessageId = item.messageId,
-                businessConnectionId = item.businessConnectionId,
+                replyToMessageId = replyMsgId,
             )
 
             synchronized(history) {
@@ -409,50 +507,150 @@ object TelegramBotController {
                 }
             }
 
-            val newCount = _uiState.value.repliedCount + 1
-            appendLog(item, aiReply, isBusiness = isBusiness, timeStr = timeStr)
+            recordChatInteraction(
+                appCtx = appCtx,
+                item = item,
+                aiReply = aiReply,
+                timeStr = timeStr,
+                countAsReply = true,
+            )
+
             val botLabel = cfg.botUsername.takeIf { it.isNotBlank() }?.let { "@$it" } ?: "Telegram Bot"
+            val newCount = _uiState.value.repliedCount
             _uiState.value = _uiState.value.copy(
-                repliedCount = newCount,
-                statusText = "Faol ($botLabel) — Xabarlar kutilmoqda",
+                statusText = "Faol ($botLabel) — Chatlar kuzatilmoqda",
                 lastError = null,
             )
-            onNotificationUpdate(
+            notificationUpdater?.invoke(
                 "Telegram AI Bot faol ($botLabel)",
-                "Oxirgi javob: ${item.senderName} • Jami: $newCount"
+                "Oxirgi javob: ${item.chatTitle} • Jami: $newCount",
             )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             val errMsg = e.localizedMessage ?: "Javob yuborishda xatolik"
-            Log.e(TAG, "Failed handling Telegram message from ${item.senderName}", e)
-            appendLog(item, aiReply = "", isBusiness = isBusiness, timeStr = timeStr, error = errMsg)
+            Log.e(TAG, "Failed handling Telegram chat message from ${item.chatTitle}", e)
+            recordChatInteraction(
+                appCtx = appCtx,
+                item = item,
+                aiReply = "",
+                timeStr = timeStr,
+                error = errMsg,
+                countAsReply = false,
+            )
+            val botLabel = cfg.botUsername.takeIf { it.isNotBlank() }?.let { "@$it" } ?: "Telegram Bot"
             _uiState.value = _uiState.value.copy(
                 lastError = errMsg,
-                statusText = "Faol — Xabarlar kutilmoqda",
+                statusText = "Faol ($botLabel) — Chatlar kuzatilmoqda",
             )
         }
     }
 
-    private fun appendLog(
+    private fun recordChatInteraction(
+        appCtx: Context,
         item: TelegramUpdateItem,
         aiReply: String,
-        isBusiness: Boolean,
         timeStr: String,
         error: String? = null,
+        countAsReply: Boolean,
     ) {
         val logEntry = TelegramChatLogItem(
             id = "${item.updateId}_${System.nanoTime()}",
             chatId = item.chatId,
+            chatTitle = item.chatTitle,
             senderName = item.senderName,
             senderUsername = item.senderUsername,
             userMessage = item.text,
             aiReply = aiReply,
-            isBusinessChat = isBusiness,
+            isGroupChat = item.isGroupChat,
             timestampText = timeStr,
             error = error,
         )
         val updatedLogs = (listOf(logEntry) + _uiState.value.logs).take(40)
-        _uiState.value = _uiState.value.copy(logs = updatedLogs)
+        val newCount = if (countAsReply) _uiState.value.repliedCount + 1 else _uiState.value.repliedCount
+        val summaries = buildThreadSummaries(updatedLogs)
+
+        _uiState.value = _uiState.value.copy(
+            repliedCount = newCount,
+            logs = updatedLogs,
+            activeChats = summaries,
+        )
+        saveLogsToPrefs(appCtx, updatedLogs, newCount)
+    }
+
+    private fun buildThreadSummaries(logs: List<TelegramChatLogItem>): List<TelegramChatThreadSummary> {
+        val grouped = LinkedHashMap<Long, MutableList<TelegramChatLogItem>>()
+        for (log in logs) {
+            grouped.getOrPut(log.chatId) { mutableListOf() }.add(log)
+        }
+        return grouped.entries.map { (chatId, entries) ->
+            val latest = entries.first()
+            TelegramChatThreadSummary(
+                chatId = chatId,
+                chatTitle = latest.chatTitle.ifBlank { latest.senderName },
+                senderUsername = latest.senderUsername,
+                isGroupChat = latest.isGroupChat,
+                lastUserMessage = latest.userMessage,
+                lastAiReply = latest.aiReply,
+                lastTimestampText = latest.timestampText,
+                messageCount = entries.size,
+                lastError = latest.error,
+            )
+        }
+    }
+
+    private fun saveLogsToPrefs(appCtx: Context, logs: List<TelegramChatLogItem>, repliedCount: Int) {
+        runCatching {
+            val arr = JSONArray()
+            logs.forEach { log ->
+                arr.put(
+                    JSONObject().apply {
+                        put("id", log.id)
+                        put("chatId", log.chatId)
+                        put("chatTitle", log.chatTitle)
+                        put("senderName", log.senderName)
+                        put("senderUsername", log.senderUsername ?: "")
+                        put("userMessage", log.userMessage)
+                        put("aiReply", log.aiReply)
+                        put("isGroupChat", log.isGroupChat)
+                        put("timestampText", log.timestampText)
+                        put("error", log.error ?: "")
+                    }
+                )
+            }
+            appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                .putString(KEY_LOGS_JSON, arr.toString())
+                .putInt(KEY_REPLIED_COUNT, repliedCount)
+                .apply()
+        }
+    }
+
+    private fun loadLogsFromPrefs(prefs: android.content.SharedPreferences): List<TelegramChatLogItem> {
+        val raw = prefs.getString(KEY_LOGS_JSON, null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val err = obj.optString("error").takeIf { it.isNotBlank() }
+                    val uname = obj.optString("senderUsername").takeIf { it.isNotBlank() }
+                    val senderName = obj.optString("senderName", "Telegram")
+                    add(
+                        TelegramChatLogItem(
+                            id = obj.optString("id", "log_$i"),
+                            chatId = obj.optLong("chatId", 0L),
+                            chatTitle = obj.optString("chatTitle").ifBlank { senderName },
+                            senderName = senderName,
+                            senderUsername = uname,
+                            userMessage = obj.optString("userMessage", ""),
+                            aiReply = obj.optString("aiReply", ""),
+                            isGroupChat = obj.optBoolean("isGroupChat", false),
+                            timestampText = obj.optString("timestampText", ""),
+                            error = err,
+                        )
+                    )
+                }
+            }
+        }.getOrDefault(emptyList())
     }
 }
