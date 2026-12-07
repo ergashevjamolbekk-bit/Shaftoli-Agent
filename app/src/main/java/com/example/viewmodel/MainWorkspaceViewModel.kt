@@ -283,6 +283,7 @@ class MainWorkspaceViewModel(
 
     fun onWorkspaceTokenAcquired(token: String) {
         _workspaceToken.value = token
+        com.example.core.TelegramBotController.updateCachedWorkspaceToken(token)
         _needsWorkspaceConsent.value = false
         _isAuthorizingWorkspace.value = false
 

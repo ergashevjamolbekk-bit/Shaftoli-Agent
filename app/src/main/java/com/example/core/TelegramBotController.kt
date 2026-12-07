@@ -3,7 +3,6 @@ package com.example.core
 import android.content.Context
 import android.content.Intent
 import android.util.Log
-import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.example.data.ai.WorkspaceAiAgent
 import com.example.data.repository.TelegramBotApiClient
@@ -25,32 +24,40 @@ import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
-import java.util.Collections
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.random.Random
 
 data class TelegramBotConfig(
     val botToken: String = "",
-    val personaPrompt: String = "Men foydalanuvchining shaxsiy Telegram akkauntida kelgan xabarlarga o'zbek tilida samimiy, aniq va foydali javob beruvchi AI yordamchisiman.",
-    val replyMode: String = "all", // "all", "private_only", "group_only"
+    val personaPrompt: String = "Men foydalanuvchining Telegram AI yordamchisiman. Rasmlarni tahlil qilaman, kunlik rejalar, Gmail va Drive fayllari bilan yordam beraman.",
+    val replyMode: String = "all", // "all", "private_only", "group_only", "business_only"
     val autoReplyEnabled: Boolean = true,
-    val personalAutoReplyEnabled: Boolean = true,
     val botName: String = "",
     val botUsername: String = "",
     val canReadAllGroupMessages: Boolean = false,
     val canConnectToBusiness: Boolean = false,
+    val ownerUserId: Long = 0L,
+    val ownerPrivateChatId: Long = 0L,
+    val ownerName: String = "",
+    val pairingCode: String = "",
+    val dailyBriefingEnabled: Boolean = true,
+    val dailyBriefingHour: Int = 8,
 )
 
 data class TelegramChatLogItem(
     val id: String,
     val chatKey: String,
+    val chatId: Long,
     val chatTitle: String,
+    val senderId: Long,
     val senderName: String,
     val senderUsername: String?,
     val userMessage: String,
     val aiReply: String,
-    val sourceTag: String, // "Shaxsiy Telegram", "TG Business", "Bot Chat"
+    val sourceTag: String, // "TG Business", "Bot Chat", "Kunlik Reja"
     val isGroupChat: Boolean,
     val timestampText: String,
     val error: String? = null,
@@ -58,7 +65,10 @@ data class TelegramChatLogItem(
 
 data class TelegramChatThreadSummary(
     val chatKey: String,
+    val chatId: Long,
+    val senderId: Long,
     val chatTitle: String,
+    val senderName: String,
     val senderUsername: String?,
     val sourceTag: String,
     val isGroupChat: Boolean,
@@ -71,12 +81,10 @@ data class TelegramChatThreadSummary(
 
 data class TelegramBotUiState(
     val config: TelegramBotConfig = TelegramBotConfig(),
-    val isNotificationAccessGranted: Boolean = false,
-    val isNotificationListenerConnected: Boolean = false,
     val isRunning: Boolean = false,
     val isTestingConnection: Boolean = false,
+    val isSendingBriefing: Boolean = false,
     val statusText: String = "To'xtatilgan",
-    val personalStatusText: String = "Bildirishnoma ruxsati kutilmoqda",
     val lastError: String? = null,
     val repliedCount: Int = 0,
     val activeBusinessConnections: Int = 0,
@@ -91,27 +99,29 @@ object TelegramBotController {
     private const val KEY_PERSONA = "persona_prompt"
     private const val KEY_REPLY_MODE = "reply_mode"
     private const val KEY_AUTO_REPLY = "auto_reply"
-    private const val KEY_PERSONAL_AUTO_REPLY = "personal_auto_reply"
     private const val KEY_BOT_NAME = "bot_name"
     private const val KEY_BOT_USERNAME = "bot_username"
     private const val KEY_CAN_READ_GROUPS = "can_read_groups"
     private const val KEY_CAN_BUSINESS = "can_business"
+    private const val KEY_OWNER_USER_ID = "owner_user_id"
+    private const val KEY_OWNER_CHAT_ID = "owner_private_chat_id"
+    private const val KEY_OWNER_NAME = "owner_name"
+    private const val KEY_PAIRING_CODE = "pairing_code"
+    private const val KEY_DAILY_BRIEFING = "daily_briefing_enabled"
+    private const val KEY_DAILY_BRIEFING_HOUR = "daily_briefing_hour"
+    private const val KEY_LAST_BRIEFING_DATE = "last_briefing_date"
     private const val KEY_REPLIED_COUNT = "replied_count"
     private const val KEY_LOGS_JSON = "chat_logs_json"
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val api = TelegramBotApiClient()
     private val aiAgent = WorkspaceAiAgent()
+    private val workspaceExecutor = TelegramWorkspaceExecutor(aiAgent = aiAgent)
     private val chatHistories = ConcurrentHashMap<String, MutableList<Pair<String, String>>>()
-    private val inFlightPersonalChats = ConcurrentHashMap.newKeySet<String>()
-    private val recentSentReplies: MutableSet<String> = Collections.synchronizedSet(
-        object : LinkedHashMap<String, Boolean>(128, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?): Boolean = size > 120
-        }.keys
-    )
 
     private var pollingJob: Job? = null
     private var activePollingToken: String? = null
+    private var lastBriefingCheckMs: Long = 0L
 
     @Volatile
     private var notificationUpdater: ((title: String, text: String) -> Unit)? = null
@@ -125,8 +135,12 @@ object TelegramBotController {
     private val _uiState = MutableStateFlow(TelegramBotUiState())
     val uiState: StateFlow<TelegramBotUiState> = _uiState.asStateFlow()
 
+    fun updateCachedWorkspaceToken(token: String?) {
+        workspaceExecutor.updateCachedToken(token)
+    }
+
     private fun normalizeReplyMode(raw: String?): String = when (raw) {
-        "private_only", "group_only", "all" -> raw
+        "private_only", "group_only", "business_only", "all" -> raw
         else -> "all"
     }
 
@@ -136,68 +150,43 @@ object TelegramBotController {
     }
 
     fun init(context: Context) {
+        if (initialized) return
         val appCtx = context.applicationContext
-        if (!initialized) {
-            val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val savedReplyMode = normalizeReplyMode(prefs.getString(KEY_REPLY_MODE, "all"))
-            val loaded = TelegramBotConfig(
-                botToken = prefs.getString(KEY_TOKEN, "") ?: "",
-                personaPrompt = prefs.getString(
-                    KEY_PERSONA,
-                    "Men foydalanuvchining shaxsiy Telegram akkauntida kelgan xabarlarga o'zbek tilida samimiy, aniq va foydali javob beruvchi AI yordamchisiman."
-                ) ?: "",
-                replyMode = savedReplyMode,
-                autoReplyEnabled = prefs.getBoolean(KEY_AUTO_REPLY, true),
-                personalAutoReplyEnabled = prefs.getBoolean(KEY_PERSONAL_AUTO_REPLY, true),
-                botName = prefs.getString(KEY_BOT_NAME, "") ?: "",
-                botUsername = prefs.getString(KEY_BOT_USERNAME, "") ?: "",
-                canReadAllGroupMessages = prefs.getBoolean(KEY_CAN_READ_GROUPS, false),
-                canConnectToBusiness = prefs.getBoolean(KEY_CAN_BUSINESS, false),
-            )
-            val restoredLogs = loadLogsFromPrefs(prefs)
-            val restoredCount = prefs.getInt(KEY_REPLIED_COUNT, restoredLogs.count { it.error == null && it.aiReply.isNotBlank() })
-            _uiState.value = _uiState.value.copy(
-                config = loaded,
-                repliedCount = restoredCount,
-                logs = restoredLogs,
-                activeChats = buildThreadSummaries(restoredLogs),
-            )
-            initialized = true
-        }
-        refreshNotificationAccessState(appCtx)
-    }
+        val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val savedReplyMode = normalizeReplyMode(prefs.getString(KEY_REPLY_MODE, "all"))
+        val code = prefs.getString(KEY_PAIRING_CODE, null)?.takeIf { it.length == 6 }
+            ?: Random.nextInt(100000, 999999).toString().also {
+                prefs.edit().putString(KEY_PAIRING_CODE, it).apply()
+            }
 
-    fun refreshNotificationAccessState(context: Context) {
-        val appCtx = context.applicationContext
-        val granted = runCatching {
-            NotificationManagerCompat.getEnabledListenerPackages(appCtx).contains(appCtx.packageName)
-        }.getOrDefault(false)
-        val enabled = _uiState.value.config.personalAutoReplyEnabled
-        val status = when {
-            !granted -> "Telegram xabarlarini o'qish ruxsati berilmagan"
-            !enabled -> "Shaxsiy Telegram avto-javob o'chirilgan"
-            _uiState.value.isNotificationListenerConnected -> "Faol — Telegramingizga kelgan xabarlarga javob beradi"
-            else -> "Ruxsat berilgan — Telegram xabarlari kutilmoqda"
-        }
-        _uiState.value = _uiState.value.copy(
-            isNotificationAccessGranted = granted,
-            personalStatusText = status,
+        val loaded = TelegramBotConfig(
+            botToken = prefs.getString(KEY_TOKEN, "") ?: "",
+            personaPrompt = prefs.getString(
+                KEY_PERSONA,
+                "Men foydalanuvchining Telegram AI yordamchisiman. Rasmlarni tahlil qilaman, kunlik rejalar, Gmail va Drive fayllari bilan yordam beraman."
+            ) ?: "",
+            replyMode = savedReplyMode,
+            autoReplyEnabled = prefs.getBoolean(KEY_AUTO_REPLY, true),
+            botName = prefs.getString(KEY_BOT_NAME, "") ?: "",
+            botUsername = prefs.getString(KEY_BOT_USERNAME, "") ?: "",
+            canReadAllGroupMessages = prefs.getBoolean(KEY_CAN_READ_GROUPS, false),
+            canConnectToBusiness = prefs.getBoolean(KEY_CAN_BUSINESS, false),
+            ownerUserId = prefs.getLong(KEY_OWNER_USER_ID, 0L),
+            ownerPrivateChatId = prefs.getLong(KEY_OWNER_CHAT_ID, 0L),
+            ownerName = prefs.getString(KEY_OWNER_NAME, "") ?: "",
+            pairingCode = code,
+            dailyBriefingEnabled = prefs.getBoolean(KEY_DAILY_BRIEFING, true),
+            dailyBriefingHour = prefs.getInt(KEY_DAILY_BRIEFING_HOUR, 8).coerceIn(5, 22),
         )
-    }
-
-    fun setNotificationListenerConnected(context: Context, connected: Boolean) {
-        init(context)
-        _uiState.value = _uiState.value.copy(isNotificationListenerConnected = connected)
-        refreshNotificationAccessState(context)
-    }
-
-    fun setPersonalAutoReplyEnabled(context: Context, enabled: Boolean) {
-        init(context)
-        val appCtx = context.applicationContext
-        val updated = _uiState.value.config.copy(personalAutoReplyEnabled = enabled)
-        saveConfigToPrefs(appCtx, updated)
-        _uiState.value = _uiState.value.copy(config = updated, lastError = null)
-        refreshNotificationAccessState(appCtx)
+        val restoredLogs = loadLogsFromPrefs(prefs)
+        val restoredCount = prefs.getInt(KEY_REPLIED_COUNT, restoredLogs.count { it.error == null && it.aiReply.isNotBlank() })
+        _uiState.value = _uiState.value.copy(
+            config = loaded,
+            repliedCount = restoredCount,
+            logs = restoredLogs,
+            activeChats = buildThreadSummaries(restoredLogs),
+        )
+        initialized = true
     }
 
     fun updateSettings(
@@ -206,6 +195,8 @@ object TelegramBotController {
         personaPrompt: String? = null,
         replyMode: String? = null,
         autoReplyEnabled: Boolean? = null,
+        dailyBriefingEnabled: Boolean? = null,
+        dailyBriefingHour: Int? = null,
     ) {
         init(context)
         val appCtx = context.applicationContext
@@ -215,9 +206,38 @@ object TelegramBotController {
             personaPrompt = personaPrompt ?: cur.personaPrompt,
             replyMode = replyMode?.let { normalizeReplyMode(it) } ?: cur.replyMode,
             autoReplyEnabled = autoReplyEnabled ?: cur.autoReplyEnabled,
+            dailyBriefingEnabled = dailyBriefingEnabled ?: cur.dailyBriefingEnabled,
+            dailyBriefingHour = dailyBriefingHour?.coerceIn(5, 22) ?: cur.dailyBriefingHour,
         )
         saveConfigToPrefs(appCtx, updated)
         _uiState.value = _uiState.value.copy(config = updated, lastError = null)
+    }
+
+    fun assignOwnerFromThread(context: Context, thread: TelegramChatThreadSummary) {
+        init(context)
+        val appCtx = context.applicationContext
+        val targetUserId = if (thread.senderId > 0L) thread.senderId else if (!thread.isGroupChat) thread.chatId else 0L
+        if (targetUserId <= 0L) return
+        val privateChat = if (!thread.isGroupChat) thread.chatId else _uiState.value.config.ownerPrivateChatId
+        val updated = _uiState.value.config.copy(
+            ownerUserId = targetUserId,
+            ownerPrivateChatId = privateChat,
+            ownerName = thread.senderName.ifBlank { thread.chatTitle },
+        )
+        saveConfigToPrefs(appCtx, updated)
+        _uiState.value = _uiState.value.copy(config = updated, lastError = null)
+    }
+
+    fun clearOwner(context: Context) {
+        init(context)
+        val appCtx = context.applicationContext
+        val updated = _uiState.value.config.copy(
+            ownerUserId = 0L,
+            ownerPrivateChatId = 0L,
+            ownerName = "",
+        )
+        saveConfigToPrefs(appCtx, updated)
+        _uiState.value = _uiState.value.copy(config = updated)
     }
 
     private fun saveConfigToPrefs(context: Context, cfg: TelegramBotConfig) {
@@ -226,135 +246,17 @@ object TelegramBotController {
             .putString(KEY_PERSONA, cfg.personaPrompt)
             .putString(KEY_REPLY_MODE, cfg.replyMode)
             .putBoolean(KEY_AUTO_REPLY, cfg.autoReplyEnabled)
-            .putBoolean(KEY_PERSONAL_AUTO_REPLY, cfg.personalAutoReplyEnabled)
             .putString(KEY_BOT_NAME, cfg.botName)
             .putString(KEY_BOT_USERNAME, cfg.botUsername)
             .putBoolean(KEY_CAN_READ_GROUPS, cfg.canReadAllGroupMessages)
             .putBoolean(KEY_CAN_BUSINESS, cfg.canConnectToBusiness)
+            .putLong(KEY_OWNER_USER_ID, cfg.ownerUserId)
+            .putLong(KEY_OWNER_CHAT_ID, cfg.ownerPrivateChatId)
+            .putString(KEY_OWNER_NAME, cfg.ownerName)
+            .putString(KEY_PAIRING_CODE, cfg.pairingCode)
+            .putBoolean(KEY_DAILY_BRIEFING, cfg.dailyBriefingEnabled)
+            .putInt(KEY_DAILY_BRIEFING_HOUR, cfg.dailyBriefingHour)
             .apply()
-    }
-
-    fun handlePersonalTelegramNotification(
-        context: Context,
-        chatKey: String,
-        chatTitle: String,
-        senderName: String,
-        messageText: String,
-        isGroupChat: Boolean,
-        timestampMs: Long,
-        sendReplyBlock: (String) -> Result<Unit>,
-    ) {
-        val appCtx = context.applicationContext
-        init(appCtx)
-        val cfg = _uiState.value.config
-        if (!cfg.personalAutoReplyEnabled) return
-
-        when (cfg.replyMode) {
-            "private_only" -> if (isGroupChat) return
-            "group_only" -> if (!isGroupChat) return
-        }
-
-        val cleanMsg = messageText.trim()
-        if (cleanMsg.isBlank()) return
-        val replyFingerprint = "$chatKey|${cleanMsg.take(180)}"
-        if (replyFingerprint in recentSentReplies) {
-            return
-        }
-
-        if (!inFlightPersonalChats.add(chatKey)) {
-            return
-        }
-
-        scope.launch {
-            val timeStr = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(timestampMs))
-            try {
-                configureAppCheck(appCtx, null)
-                _uiState.value = _uiState.value.copy(
-                    personalStatusText = "$chatTitle uchun AI javob tayyorlanmoqda..."
-                )
-
-                val history = chatHistories.getOrPut(chatKey) { mutableListOf() }
-                val snapshotHistory = synchronized(history) { history.toList() }
-
-                val aiReply = aiAgent.generateTelegramReply(
-                    senderName = senderName,
-                    chatTitle = chatTitle,
-                    isGroupChat = isGroupChat,
-                    incomingText = cleanMsg,
-                    chatHistory = snapshotHistory,
-                    botPersonaPrompt = cfg.personaPrompt,
-                    languageCode = "uz",
-                )
-
-                recentSentReplies.add("$chatKey|${aiReply.trim().take(180)}")
-                val sendRes = sendReplyBlock(aiReply)
-                if (sendRes.isSuccess) {
-                    synchronized(history) {
-                        history.add("user" to cleanMsg)
-                        history.add("model" to aiReply)
-                        while (history.size > 12) {
-                            history.removeAt(0)
-                        }
-                    }
-                    recordInteraction(
-                        appCtx = appCtx,
-                        chatKey = chatKey,
-                        chatTitle = chatTitle,
-                        senderName = senderName,
-                        senderUsername = null,
-                        userMessage = cleanMsg,
-                        aiReply = aiReply,
-                        sourceTag = "Shaxsiy Telegram",
-                        isGroupChat = isGroupChat,
-                        timeStr = timeStr,
-                        error = null,
-                        countAsReply = true,
-                    )
-                    refreshNotificationAccessState(appCtx)
-                } else {
-                    val errMsg = sendRes.exceptionOrNull()?.localizedMessage ?: "Telegram bildirishnomasiga javob yuborib bo'lmadi."
-                    recordInteraction(
-                        appCtx = appCtx,
-                        chatKey = chatKey,
-                        chatTitle = chatTitle,
-                        senderName = senderName,
-                        senderUsername = null,
-                        userMessage = cleanMsg,
-                        aiReply = "",
-                        sourceTag = "Shaxsiy Telegram",
-                        isGroupChat = isGroupChat,
-                        timeStr = timeStr,
-                        error = errMsg,
-                        countAsReply = false,
-                    )
-                    _uiState.value = _uiState.value.copy(lastError = errMsg)
-                    refreshNotificationAccessState(appCtx)
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                val errMsg = e.localizedMessage ?: "AI javob tayyorlashda xatolik."
-                Log.e(TAG, "Personal Telegram auto-reply error for $chatTitle", e)
-                recordInteraction(
-                    appCtx = appCtx,
-                    chatKey = chatKey,
-                    chatTitle = chatTitle,
-                    senderName = senderName,
-                    senderUsername = null,
-                    userMessage = cleanMsg,
-                    aiReply = "",
-                    sourceTag = "Shaxsiy Telegram",
-                    isGroupChat = isGroupChat,
-                    timeStr = timeStr,
-                    error = errMsg,
-                    countAsReply = false,
-                )
-                _uiState.value = _uiState.value.copy(lastError = errMsg)
-                refreshNotificationAccessState(appCtx)
-            } finally {
-                inFlightPersonalChats.remove(chatKey)
-            }
-        }
     }
 
     fun verifyConnection(context: Context, onResult: (Result<String>) -> Unit = {}) {
@@ -383,10 +285,10 @@ object TelegramBotController {
                     canConnectToBusiness = info.canConnectToBusiness,
                 )
                 saveConfigToPrefs(appCtx, updated)
-                val msg = if (info.canConnectToBusiness) {
-                    "@${info.username} ulandi (Business rejimi yoqilgan)!"
+                val msg = if (info.canReadAllGroupMessages) {
+                    "@${info.username} ulandi (Guruh va shaxsiy chatlar tayyor)!"
                 } else {
-                    "@${info.username} muvaffaqiyatli ulandi!"
+                    "@${info.username} ulandi! Guruhlar uchun Group Privacy ni o'chiring yoki botni Admin qiling."
                 }
                 _uiState.value = _uiState.value.copy(
                     config = updated,
@@ -404,6 +306,64 @@ object TelegramBotController {
                     statusText = if (_uiState.value.isRunning) _uiState.value.statusText else "Ulanishda xatolik",
                     lastError = errMsg,
                 )
+                onResult(Result.failure(e))
+            }
+        }
+    }
+
+    fun sendDailyBriefingNow(context: Context, onResult: (Result<String>) -> Unit = {}) {
+        init(context)
+        val appCtx = context.applicationContext
+        val cfg = _uiState.value.config
+        val token = cfg.botToken.trim()
+        if (token.isBlank() || !token.contains(":")) {
+            val msg = "Avval Bot Token kiriting."
+            onResult(Result.failure(IllegalArgumentException(msg)))
+            return
+        }
+        val targetChatId = cfg.ownerPrivateChatId.takeIf { it != 0L } ?: cfg.ownerUserId.takeIf { it > 0L }
+        if (targetChatId == null) {
+            val msg = "Avval Telegramda botingizga `/admin ${cfg.pairingCode}` yuboring yoki Chatlar ro'yxatidan o'zingizni Admin qiling."
+            onResult(Result.failure(IllegalStateException(msg)))
+            return
+        }
+
+        scope.launch {
+            _uiState.value = _uiState.value.copy(isSendingBriefing = true, lastError = null)
+            try {
+                val briefingRes = workspaceExecutor.buildDailyPlanBriefing(appCtx)
+                val briefingText = briefingRes.getOrThrow()
+                api.sendMessage(token, targetChatId, briefingText)
+
+                val todayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+                appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                    .putString(KEY_LAST_BRIEFING_DATE, todayStr)
+                    .apply()
+
+                val timeStr = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+                recordInteraction(
+                    appCtx = appCtx,
+                    chatKey = "bot_$targetChatId",
+                    chatId = targetChatId,
+                    chatTitle = cfg.ownerName.ifBlank { "Kunlik Reja" },
+                    senderId = cfg.ownerUserId,
+                    senderName = cfg.ownerName.ifBlank { "Admin" },
+                    senderUsername = null,
+                    userMessage = "Kunlik rejalar hisoboti",
+                    aiReply = briefingText,
+                    sourceTag = "Kunlik Reja",
+                    isGroupChat = false,
+                    timeStr = timeStr,
+                    error = null,
+                    countAsReply = true,
+                )
+                _uiState.value = _uiState.value.copy(isSendingBriefing = false)
+                onResult(Result.success("Bugungi rejalar Telegramingizga yuborildi!"))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val errMsg = e.localizedMessage ?: "Rejalarni yuborib bo'lmadi."
+                _uiState.value = _uiState.value.copy(isSendingBriefing = false, lastError = errMsg)
                 onResult(Result.failure(e))
             }
         }
@@ -453,7 +413,6 @@ object TelegramBotController {
 
     fun clearLogs(context: Context? = null) {
         chatHistories.clear()
-        recentSentReplies.clear()
         _uiState.value = _uiState.value.copy(
             logs = emptyList(),
             activeChats = emptyList(),
@@ -558,6 +517,8 @@ object TelegramBotController {
                                 item = item,
                             )
                         }
+
+                        maybeSendScheduledDailyBriefing(appCtx, currentToken, _uiState.value.config)
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: TelegramBotAuthException) {
@@ -601,40 +562,129 @@ object TelegramBotController {
         }
     }
 
+    private suspend fun maybeSendScheduledDailyBriefing(
+        appCtx: Context,
+        token: String,
+        cfg: TelegramBotConfig,
+    ) {
+        val now = System.currentTimeMillis()
+        if (now - lastBriefingCheckMs < 60_000L) return
+        lastBriefingCheckMs = now
+
+        if (!cfg.dailyBriefingEnabled) return
+        val targetChatId = cfg.ownerPrivateChatId.takeIf { it != 0L } ?: return
+        val cal = Calendar.getInstance()
+        if (cal.get(Calendar.HOUR_OF_DAY) < cfg.dailyBriefingHour) return
+
+        val todayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(cal.time)
+        val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (prefs.getString(KEY_LAST_BRIEFING_DATE, "") == todayStr) return
+
+        val briefingRes = workspaceExecutor.buildDailyPlanBriefing(appCtx)
+        val briefingText = briefingRes.getOrNull() ?: return
+        runCatching {
+            api.sendMessage(token, targetChatId, briefingText)
+            prefs.edit().putString(KEY_LAST_BRIEFING_DATE, todayStr).apply()
+            val timeStr = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+            recordInteraction(
+                appCtx = appCtx,
+                chatKey = "bot_$targetChatId",
+                chatId = targetChatId,
+                chatTitle = cfg.ownerName.ifBlank { "Kunlik Reja" },
+                senderId = cfg.ownerUserId,
+                senderName = cfg.ownerName.ifBlank { "Admin" },
+                senderUsername = null,
+                userMessage = "Avtomatik kunlik rejalar (${cfg.dailyBriefingHour}:00)",
+                aiReply = briefingText,
+                sourceTag = "Kunlik Reja",
+                isGroupChat = false,
+                timeStr = timeStr,
+                error = null,
+                countAsReply = true,
+            )
+        }
+    }
+
     private suspend fun handleIncomingBotUpdate(
         appCtx: Context,
         token: String,
         cfg: TelegramBotConfig,
         item: TelegramUpdateItem,
     ) {
+        val isBusiness = item.businessConnectionId != null
         when (cfg.replyMode) {
             "private_only" -> if (item.isGroupChat) return
             "group_only" -> if (!item.isGroupChat) return
+            "business_only" -> if (!isBusiness) return
         }
 
-        val isBusiness = item.businessConnectionId != null
         val sourceTag = if (isBusiness) "TG Business" else "Bot Chat"
         val chatKey = if (isBusiness) "biz_${item.chatId}" else "bot_${item.chatId}"
         val timeStr = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(item.timestampSec * 1000L))
         val replyMsgId = if (item.isGroupChat) item.messageId else null
+        val displayUserText = buildString {
+            if (item.photoFileId != null) append("[Rasm] ")
+            append(item.text.ifBlank { "(Matnsiz rasm)" })
+        }
 
+        // Slash commands handling
         if (!isBusiness && item.text.startsWith("/")) {
-            val cmd = item.text
-                .substringBefore(" ")
+            val rawParts = item.text.trim().split(Regex("\\s+"))
+            val cmd = rawParts.firstOrNull().orEmpty()
                 .substringBefore("@")
                 .lowercase(Locale.ROOT)
+            val arg = rawParts.drop(1).joinToString(" ").trim()
+
             when (cmd) {
-                "/clear" -> {
-                    chatHistories.remove(chatKey)
-                    val reply = "Suhbat xotirasi tozalandi. Yangi savolingizni yozishingiz mumkin!"
-                    val sendRes = runCatching { api.sendMessage(token, item.chatId, reply, replyMsgId, item.businessConnectionId) }
+                "/admin" -> {
+                    val reply = if (arg == cfg.pairingCode && cfg.pairingCode.isNotBlank()) {
+                        val updated = cfg.copy(
+                            ownerUserId = item.senderId,
+                            ownerPrivateChatId = if (!item.isGroupChat) item.chatId else cfg.ownerPrivateChatId,
+                            ownerName = item.senderName,
+                        )
+                        saveConfigToPrefs(appCtx, updated)
+                        _uiState.value = _uiState.value.copy(config = updated)
+                        "Tasdiqlandi! Endi siz (${item.senderName}) bot egasisiz. Menga:\n• Rasm yuborib tahlil qildirishingiz\n• Kunlik rejalaringizni so'rashingiz (/rejalar)\n• Gmail xabarlaringizni olishingiz (/gmail)\n• Google Drive fayllaringizni yuklab olishingiz (/drive) mumkin!"
+                    } else {
+                        "Admin kodi noto'g'ri. Ilovadagi 'TG Bot' bo'limida ko'rsatilgan 6 xonali kodni kiriting (Masalan: /admin 123456) yoki chat ro'yxatidan 'Admin qilish' tugmasini bosing."
+                    }
+                    val sendRes = runCatching {
+                        api.sendMessage(token, item.chatId, reply, replyMsgId, item.messageThreadId, null)
+                    }
                     recordInteraction(
                         appCtx = appCtx,
                         chatKey = chatKey,
+                        chatId = item.chatId,
                         chatTitle = item.chatTitle,
+                        senderId = item.senderId,
                         senderName = item.senderName,
                         senderUsername = item.senderUsername,
-                        userMessage = item.text,
+                        userMessage = displayUserText,
+                        aiReply = reply,
+                        sourceTag = sourceTag,
+                        isGroupChat = item.isGroupChat,
+                        timeStr = timeStr,
+                        error = sendRes.exceptionOrNull()?.localizedMessage,
+                        countAsReply = sendRes.isSuccess,
+                    )
+                    return
+                }
+                "/clear" -> {
+                    chatHistories.remove(chatKey)
+                    val reply = "Suhbat xotirasi tozalandi. Yangi savolingizni yoki rasmingizni yuborishingiz mumkin!"
+                    val sendRes = runCatching {
+                        api.sendMessage(token, item.chatId, reply, replyMsgId, item.messageThreadId, null)
+                    }
+                    recordInteraction(
+                        appCtx = appCtx,
+                        chatKey = chatKey,
+                        chatId = item.chatId,
+                        chatTitle = item.chatTitle,
+                        senderId = item.senderId,
+                        senderName = item.senderName,
+                        senderUsername = item.senderUsername,
+                        userMessage = displayUserText,
                         aiReply = reply,
                         sourceTag = sourceTag,
                         isGroupChat = item.isGroupChat,
@@ -645,15 +695,22 @@ object TelegramBotController {
                     return
                 }
                 "/start", "/help" -> {
-                    val reply = "Assalomu alaykum, ${item.senderName}! Men chatlarga avtomatik javob beruvchi AI botman. Savolingizni yozing — darhol javob beraman."
-                    val sendRes = runCatching { api.sendMessage(token, item.chatId, reply, replyMsgId, item.businessConnectionId) }
+                    val adminHint = if (cfg.ownerUserId == 0L) {
+                        "\n\nAdmin sifatida ulanish uchun ilovada ko'rsatilgan kod bilan `/admin <kod>` yuboring."
+                    } else ""
+                    val reply = "Assalomu alaykum, ${item.senderName}! Men sun'iy intellekt botman.\n\nImkoniyatlarim:\n• Oddiy suhbat va savol-javob (guruh va shaxsiy chatlarda)\n• Yuborilgan rasmlarni AI orqali tahlil qilish\n• Admin uchun: Kunlik rejalar (/rejalar), Gmail xabarlar (/gmail) va Google Drive fayllar (/drive)$adminHint"
+                    val sendRes = runCatching {
+                        api.sendMessage(token, item.chatId, reply, replyMsgId, item.messageThreadId, null)
+                    }
                     recordInteraction(
                         appCtx = appCtx,
                         chatKey = chatKey,
+                        chatId = item.chatId,
                         chatTitle = item.chatTitle,
+                        senderId = item.senderId,
                         senderName = item.senderName,
                         senderUsername = item.senderUsername,
-                        userMessage = item.text,
+                        userMessage = displayUserText,
                         aiReply = reply,
                         sourceTag = sourceTag,
                         isGroupChat = item.isGroupChat,
@@ -670,10 +727,12 @@ object TelegramBotController {
             recordInteraction(
                 appCtx = appCtx,
                 chatKey = chatKey,
+                chatId = item.chatId,
                 chatTitle = item.chatTitle,
+                senderId = item.senderId,
                 senderName = item.senderName,
                 senderUsername = item.senderUsername,
-                userMessage = item.text,
+                userMessage = displayUserText,
                 aiReply = "(Avtomatik javob o'chirilgan)",
                 sourceTag = sourceTag,
                 isGroupChat = item.isGroupChat,
@@ -685,34 +744,90 @@ object TelegramBotController {
         }
 
         _uiState.value = _uiState.value.copy(
-            statusText = "${item.chatTitle} chatiga AI javob yozmoqda..."
+            statusText = "${item.chatTitle} chatiga AI javob tayyorlamoqda..."
         )
 
         try {
-            api.sendChatAction(token, item.chatId, "typing", item.businessConnectionId)
+            api.sendChatAction(token, item.chatId, "typing", item.messageThreadId, item.businessConnectionId)
             val history = chatHistories.getOrPut(chatKey) { mutableListOf() }
             val snapshotHistory = synchronized(history) { history.toList() }
 
-            val aiReply = aiAgent.generateTelegramReply(
-                senderName = item.senderName,
-                chatTitle = item.chatTitle,
-                isGroupChat = item.isGroupChat,
-                incomingText = item.text,
-                chatHistory = snapshotHistory,
-                botPersonaPrompt = cfg.personaPrompt,
-                languageCode = "uz",
-            )
+            val aiReply: String
+            var sentFileNote = ""
+
+            if (item.photoFileId != null) {
+                val imgBytes = api.downloadTelegramFile(token, item.photoFileId)
+                aiReply = aiAgent.generateTelegramImageReply(
+                    senderName = item.senderName,
+                    chatTitle = item.chatTitle,
+                    isGroupChat = item.isGroupChat,
+                    imageBytes = imgBytes,
+                    imageMimeType = item.photoMimeType ?: "image/jpeg",
+                    captionPrompt = item.text,
+                    chatHistory = snapshotHistory,
+                    botPersonaPrompt = cfg.personaPrompt,
+                    languageCode = "uz",
+                )
+            } else {
+                val basePlan = aiAgent.planTools(item.text, "Tashkent")
+                val finalPlan = workspaceExecutor.detectExplicitWorkspaceIntent(item.text, basePlan)
+                val needsPrivateWorkspace = finalPlan.needsCalendar || finalPlan.needsGmail ||
+                    finalPlan.needsDriveSearch || finalPlan.needsDriveAnalysis
+
+                if (needsPrivateWorkspace) {
+                    val isAuthorizedOwner = !isBusiness && cfg.ownerUserId != 0L && item.senderId == cfg.ownerUserId
+                    if (!isAuthorizedOwner) {
+                        aiReply = if (cfg.ownerUserId == 0L) {
+                            "Gmail, Google Drive va Kalendar rejalari uchun avval ilovadagi 'TG Bot' bo'limidan o'zingizni Admin qilib tasdiqlang (`/admin ${cfg.pairingCode}`)."
+                        } else {
+                            "Kechirasiz, Gmail, Google Drive fayllari va shaxsiy kunlik rejalar faqat bot egasi (Admin) uchun himoyalangan."
+                        }
+                    } else {
+                        val outcome = workspaceExecutor.handleOwnerWorkspaceRequest(
+                            appCtx = appCtx,
+                            telegramApi = api,
+                            botToken = token,
+                            chatId = item.chatId,
+                            replyToMessageId = replyMsgId,
+                            messageThreadId = item.messageThreadId,
+                            businessConnectionId = item.businessConnectionId,
+                            senderName = item.senderName,
+                            chatTitle = item.chatTitle,
+                            isGroupChat = item.isGroupChat,
+                            userText = item.text,
+                            plan = finalPlan,
+                            history = snapshotHistory,
+                            personaPrompt = cfg.personaPrompt,
+                        )
+                        aiReply = outcome.replyText
+                        if (outcome.sentFilesCount > 0) {
+                            sentFileNote = " (${outcome.sentFilesCount} ta Drive fayl yuborildi)"
+                        }
+                    }
+                } else {
+                    aiReply = aiAgent.generateTelegramReply(
+                        senderName = item.senderName,
+                        chatTitle = item.chatTitle,
+                        isGroupChat = item.isGroupChat,
+                        incomingText = item.text,
+                        chatHistory = snapshotHistory,
+                        botPersonaPrompt = cfg.personaPrompt,
+                        languageCode = "uz",
+                    )
+                }
+            }
 
             api.sendMessage(
                 botToken = token,
                 chatId = item.chatId,
                 text = aiReply,
                 replyToMessageId = replyMsgId,
+                messageThreadId = item.messageThreadId,
                 businessConnectionId = item.businessConnectionId,
             )
 
             synchronized(history) {
-                history.add("user" to item.text)
+                history.add("user" to displayUserText)
                 history.add("model" to aiReply)
                 while (history.size > 12) {
                     history.removeAt(0)
@@ -722,11 +837,13 @@ object TelegramBotController {
             recordInteraction(
                 appCtx = appCtx,
                 chatKey = chatKey,
+                chatId = item.chatId,
                 chatTitle = item.chatTitle,
+                senderId = item.senderId,
                 senderName = item.senderName,
                 senderUsername = item.senderUsername,
-                userMessage = item.text,
-                aiReply = aiReply,
+                userMessage = displayUserText,
+                aiReply = aiReply + sentFileNote,
                 sourceTag = sourceTag,
                 isGroupChat = item.isGroupChat,
                 timeStr = timeStr,
@@ -752,10 +869,12 @@ object TelegramBotController {
             recordInteraction(
                 appCtx = appCtx,
                 chatKey = chatKey,
+                chatId = item.chatId,
                 chatTitle = item.chatTitle,
+                senderId = item.senderId,
                 senderName = item.senderName,
                 senderUsername = item.senderUsername,
-                userMessage = item.text,
+                userMessage = displayUserText,
                 aiReply = "",
                 sourceTag = sourceTag,
                 isGroupChat = item.isGroupChat,
@@ -774,7 +893,9 @@ object TelegramBotController {
     private fun recordInteraction(
         appCtx: Context,
         chatKey: String,
+        chatId: Long,
         chatTitle: String,
+        senderId: Long,
         senderName: String,
         senderUsername: String?,
         userMessage: String,
@@ -788,7 +909,9 @@ object TelegramBotController {
         val logEntry = TelegramChatLogItem(
             id = "${chatKey}_${System.nanoTime()}",
             chatKey = chatKey,
+            chatId = chatId,
             chatTitle = chatTitle,
+            senderId = senderId,
             senderName = senderName,
             senderUsername = senderUsername,
             userMessage = userMessage,
@@ -819,7 +942,10 @@ object TelegramBotController {
             val latest = entries.first()
             TelegramChatThreadSummary(
                 chatKey = chatKey,
+                chatId = latest.chatId,
+                senderId = latest.senderId,
                 chatTitle = latest.chatTitle.ifBlank { latest.senderName },
+                senderName = latest.senderName,
                 senderUsername = latest.senderUsername,
                 sourceTag = latest.sourceTag,
                 isGroupChat = latest.isGroupChat,
@@ -840,7 +966,9 @@ object TelegramBotController {
                     JSONObject().apply {
                         put("id", log.id)
                         put("chatKey", log.chatKey)
+                        put("chatId", log.chatId)
                         put("chatTitle", log.chatTitle)
+                        put("senderId", log.senderId)
                         put("senderName", log.senderName)
                         put("senderUsername", log.senderUsername ?: "")
                         put("userMessage", log.userMessage)
@@ -876,7 +1004,9 @@ object TelegramBotController {
                         TelegramChatLogItem(
                             id = obj.optString("id", "log_$i"),
                             chatKey = chatKey,
+                            chatId = obj.optLong("chatId", 0L),
                             chatTitle = obj.optString("chatTitle").ifBlank { senderName },
+                            senderId = obj.optLong("senderId", 0L),
                             senderName = senderName,
                             senderUsername = uname,
                             userMessage = obj.optString("userMessage", ""),

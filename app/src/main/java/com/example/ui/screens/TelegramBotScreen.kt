@@ -1,11 +1,13 @@
 package com.example.ui.screens
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
-import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -31,20 +33,22 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AdminPanelSettings
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.ErrorOutline
-import androidx.compose.material.icons.filled.ExpandLess
-import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Forum
 import androidx.compose.material.icons.filled.Groups
-import androidx.compose.material.icons.filled.NotificationsActive
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Save
-import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.SmartToy
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Visibility
@@ -68,7 +72,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -87,10 +90,8 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.core.TelegramBotConfig
 import com.example.core.TelegramBotController
 import com.example.core.TelegramChatLogItem
 import com.example.core.TelegramChatThreadSummary
@@ -102,22 +103,8 @@ fun TelegramBotScreen(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
-
     LaunchedEffect(Unit) {
         TelegramBotController.init(context)
-    }
-
-    DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                TelegramBotController.refreshNotificationAccessState(context)
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose {
-            lifecycleOwner.lifecycle.removeObserver(observer)
-        }
     }
 
     val uiState by TelegramBotController.uiState.collectAsStateWithLifecycle()
@@ -129,7 +116,6 @@ fun TelegramBotScreen(
         mutableStateOf(uiState.config.personaPrompt)
     }
     var showToken by rememberSaveable { mutableStateOf(false) }
-    var showBotTokenSection by rememberSaveable { mutableStateOf(false) }
     var feedTab by rememberSaveable { mutableIntStateOf(0) } // 0 = Chatlar, 1 = Barcha xabarlar
 
     val startServiceSafely: () -> Unit = {
@@ -140,7 +126,7 @@ fun TelegramBotScreen(
         )
         val result = TelegramBotController.startBot(context)
         result.onSuccess {
-            onShowMessage("Bot chatlarga javob berish uchun yoqildi.")
+            onShowMessage("Telegram AI bot ishga tushirildi.")
         }.onFailure { err ->
             onShowMessage(err.message ?: "Botni yoqishda xatolik.")
         }
@@ -150,7 +136,7 @@ fun TelegramBotScreen(
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
         if (!granted) {
-            onShowMessage("Bildirishnoma ruxsati berilmadi, lekin bot fon rejimida ishlaydi.")
+            onShowMessage("Bildirishnoma ruxsati berilmadi, lekin bot ishlashda davom etadi.")
         }
         startServiceSafely()
     }
@@ -169,16 +155,6 @@ fun TelegramBotScreen(
         startServiceSafely()
     }
 
-    fun openNotificationListenerSettings() {
-        val opened = runCatching {
-            val intent = Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
-            context.startActivity(intent)
-        }.isSuccess
-        if (!opened) {
-            onShowMessage("Bildirishnomaga kirish sozlamalarini ochib bo'lmadi.")
-        }
-    }
-
     fun openTelegramTarget(tgUri: String, webUrl: String) {
         val openedApp = runCatching {
             context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(tgUri)))
@@ -193,6 +169,12 @@ fun TelegramBotScreen(
         }
     }
 
+    fun copyToClipboard(label: String, text: String) {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        cm?.setPrimaryClip(ClipData.newPlainText(label, text))
+        onShowMessage("Nusxalandi: $text")
+    }
+
     Box(
         modifier = modifier.fillMaxSize(),
         contentAlignment = Alignment.TopCenter,
@@ -205,26 +187,261 @@ fun TelegramBotScreen(
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             item {
-                PersonalTelegramHeroCard(
-                    isAccessGranted = uiState.isNotificationAccessGranted,
-                    isListenerConnected = uiState.isNotificationListenerConnected,
-                    personalAutoReplyEnabled = uiState.config.personalAutoReplyEnabled,
-                    personalStatusText = uiState.personalStatusText,
+                BotStatusHeroCard(
+                    isRunning = uiState.isRunning,
+                    statusText = uiState.statusText,
+                    botUsername = uiState.config.botUsername,
+                    botName = uiState.config.botName,
                     activeChatsCount = uiState.activeChats.size,
                     repliedCount = uiState.repliedCount,
+                    activeBusinessConnections = uiState.activeBusinessConnections,
                     lastError = uiState.lastError,
-                    onTogglePersonalAutoReply = { enabled ->
-                        TelegramBotController.setPersonalAutoReplyEnabled(context, enabled)
-                        onShowMessage(
-                            if (enabled) {
-                                "Shaxsiy Telegramingizga avto-javob yoqildi."
-                            } else {
-                                "Shaxsiy Telegramingizga avto-javob o'chirildi."
-                            }
+                    onToggleBot = {
+                        if (uiState.isRunning) {
+                            TelegramBotController.stopBot(context)
+                            onShowMessage("Telegram AI bot to'xtatildi.")
+                        } else {
+                            requestStartBot()
+                        }
+                    },
+                    onOpenBot = { username ->
+                        openTelegramTarget(
+                            tgUri = "tg://resolve?domain=$username",
+                            webUrl = "https://t.me/$username",
                         )
                     },
-                    onOpenNotificationAccess = { openNotificationListenerSettings() },
                 )
+            }
+
+            if (uiState.config.botUsername.isNotBlank() && !uiState.config.canReadAllGroupMessages) {
+                item {
+                    Card(
+                        shape = MaterialTheme.shapes.large,
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f),
+                        ),
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Info,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.secondary,
+                                )
+                                Text(
+                                    text = "Guruhlarda AI ishlashi uchun muhim qadam",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                            Text(
+                                text = "Hozir botda Group Privacy yoqilgan — Telegram guruhdagi oddiy xabarlarni botga yubormaydi. Guruhlarda ishlashi uchun quyidagilardan birini qiling:\n" +
+                                    "1) Botni guruhingizga Admin qilib qo'shing (eng osoni!), YOKI\n" +
+                                    "2) @BotFather → /mybots → Bot Settings → Group Privacy → Turn off.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            OutlinedButton(
+                                onClick = {
+                                    openTelegramTarget(
+                                        tgUri = "tg://resolve?domain=BotFather",
+                                        webUrl = "https://t.me/BotFather",
+                                    )
+                                },
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("group_privacy_botfather_button"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.OpenInNew,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text("BotFather-ni ochish")
+                            }
+                        }
+                    }
+                }
+            }
+
+            item {
+                AdminAndWorkspaceCard(
+                    config = uiState.config,
+                    isSendingBriefing = uiState.isSendingBriefing,
+                    onCopyAdminCommand = {
+                        copyToClipboard("Admin kodi", "/admin ${uiState.config.pairingCode}")
+                    },
+                    onClearOwner = {
+                        TelegramBotController.clearOwner(context)
+                        onShowMessage("Admin bog'lanishi uzildi.")
+                    },
+                    onToggleDailyBriefing = { enabled ->
+                        TelegramBotController.updateSettings(
+                            context = context,
+                            dailyBriefingEnabled = enabled,
+                        )
+                    },
+                    onSelectBriefingHour = { hour ->
+                        TelegramBotController.updateSettings(
+                            context = context,
+                            dailyBriefingHour = hour,
+                        )
+                    },
+                    onSendBriefingNow = {
+                        TelegramBotController.sendDailyBriefingNow(context) { res ->
+                            res.onSuccess { onShowMessage(it) }
+                                .onFailure { onShowMessage(it.localizedMessage ?: "Yuborishda xatolik") }
+                        }
+                    },
+                )
+            }
+
+            item {
+                Card(
+                    shape = MaterialTheme.shapes.large,
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceContainer,
+                    ),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Link,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                            )
+                            Text(
+                                text = "Bot Token va Ulanish",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+
+                        OutlinedTextField(
+                            value = tokenDraft,
+                            onValueChange = {
+                                tokenDraft = it
+                                TelegramBotController.updateSettings(
+                                    context = context,
+                                    botToken = it,
+                                )
+                            },
+                            label = { Text("Bot Token (@BotFather)") },
+                            placeholder = { Text("123456789:ABCdef...") },
+                            singleLine = true,
+                            visualTransformation = if (showToken) {
+                                VisualTransformation.None
+                            } else {
+                                PasswordVisualTransformation()
+                            },
+                            trailingIcon = {
+                                IconButton(
+                                    onClick = { showToken = !showToken },
+                                    modifier = Modifier.minimumInteractiveComponentSize(),
+                                ) {
+                                    Icon(
+                                        imageVector = if (showToken) {
+                                            Icons.Filled.VisibilityOff
+                                        } else {
+                                            Icons.Filled.Visibility
+                                        },
+                                        contentDescription = if (showToken) {
+                                            "Tokenni yashirish"
+                                        } else {
+                                            "Tokenni ko'rsatish"
+                                        },
+                                    )
+                                }
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("telegram_bot_token_input"),
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            FilledTonalButton(
+                                onClick = {
+                                    TelegramBotController.updateSettings(
+                                        context = context,
+                                        botToken = tokenDraft,
+                                        personaPrompt = personaDraft,
+                                    )
+                                    TelegramBotController.verifyConnection(context) { result ->
+                                        result.onSuccess { msg -> onShowMessage(msg) }
+                                            .onFailure { err ->
+                                                onShowMessage(
+                                                    err.localizedMessage ?: "Tokenni tekshirib bo'lmadi."
+                                                )
+                                            }
+                                    }
+                                },
+                                enabled = !uiState.isTestingConnection,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("telegram_bot_verify_button"),
+                            ) {
+                                if (uiState.isTestingConnection) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(18.dp),
+                                        strokeWidth = 2.dp,
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("Tekshirilmoqda...")
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Filled.CheckCircle,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("Tekshirish")
+                                }
+                            }
+
+                            OutlinedButton(
+                                onClick = {
+                                    openTelegramTarget(
+                                        tgUri = "tg://resolve?domain=BotFather",
+                                        webUrl = "https://t.me/BotFather",
+                                    )
+                                },
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("open_botfather_button"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.OpenInNew,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text("BotFather")
+                            }
+                        }
+                    }
+                }
             }
 
             item {
@@ -250,14 +467,45 @@ fun TelegramBotScreen(
                                 tint = MaterialTheme.colorScheme.primary,
                             )
                             Text(
-                                text = "Chatlarga Avto-Javob Sozlamalari",
+                                text = "AI Rejim va Ko'rsatmalar",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.SemiBold,
                             )
                         }
 
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Avtomatik AI javob berish",
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                Text(
+                                    text = "Rasm tahlili, chatlar va Workspace buyruqlari",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Switch(
+                                checked = uiState.config.autoReplyEnabled,
+                                onCheckedChange = { enabled ->
+                                    TelegramBotController.updateSettings(
+                                        context = context,
+                                        autoReplyEnabled = enabled,
+                                    )
+                                },
+                                modifier = Modifier.testTag("telegram_auto_reply_switch"),
+                            )
+                        }
+
                         Text(
-                            text = "Qaysi chatlarga avto javob berilsin:",
+                            text = "Qaysi chatlarga javob berilsin:",
                             style = MaterialTheme.typography.labelLarge,
                         )
 
@@ -267,8 +515,9 @@ fun TelegramBotScreen(
                         ) {
                             val modes = listOf(
                                 "all" to "Barcha chatlar",
-                                "private_only" to "Faqat shaxsiy chatlar",
-                                "group_only" to "Faqat guruhlar",
+                                "private_only" to "Shaxsiy chatlar",
+                                "group_only" to "Guruhlar",
+                                "business_only" to "Faqat TG Business",
                             )
                             modes.forEach { (modeKey, label) ->
                                 FilterChip(
@@ -290,7 +539,7 @@ fun TelegramBotScreen(
                         OutlinedTextField(
                             value = personaDraft,
                             onValueChange = { personaDraft = it },
-                            label = { Text("Sizning nomingizdan AI suhbat uslubi va qoidalari") },
+                            label = { Text("AI suhbat uslubi va qoidalari") },
                             minLines = 3,
                             maxLines = 6,
                             modifier = Modifier
@@ -302,9 +551,10 @@ fun TelegramBotScreen(
                             onClick = {
                                 TelegramBotController.updateSettings(
                                     context = context,
+                                    botToken = tokenDraft,
                                     personaPrompt = personaDraft,
                                 )
-                                onShowMessage("AI suhbat uslubi saqlandi.")
+                                onShowMessage("Bot sozlamalari saqlandi.")
                             },
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -401,18 +651,18 @@ fun TelegramBotScreen(
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Icon(
-                                imageVector = Icons.Filled.NotificationsActive,
+                                imageVector = Icons.Filled.SmartToy,
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.size(36.dp),
                             )
                             Text(
-                                text = "Hali Telegram xabarlari kelmadi",
+                                text = "Hali xabarlar kelmadi",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Medium,
                             )
                             Text(
-                                text = "Yuqoridan bildirishnoma ruxsatini yoqing — shaxsiy Telegramingizga kim yozsa ham, AI darhol sizning nomingizdan javob yozadi va shu yerda ko'rsatadi.",
+                                text = "Botni yoqing — yuborilgan rasmlar, guruh va shaxsiy chatlar, Gmail/Drive/Reja javoblari shu yerda ko'rinadi.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -421,242 +671,18 @@ fun TelegramBotScreen(
                 }
             } else if (feedTab == 0) {
                 items(uiState.activeChats, key = { it.chatKey }) { thread ->
-                    TelegramChatThreadCard(thread = thread)
+                    TelegramChatThreadCard(
+                        thread = thread,
+                        isCurrentOwner = uiState.config.ownerUserId != 0L && thread.senderId == uiState.config.ownerUserId,
+                        onAssignOwner = {
+                            TelegramBotController.assignOwnerFromThread(context, thread)
+                            onShowMessage("${thread.senderName} bot Admini sifatida belgilandi!")
+                        },
+                    )
                 }
             } else {
                 items(uiState.logs, key = { it.id }) { log ->
                     TelegramLogCard(log = log)
-                }
-            }
-
-            item {
-                Card(
-                    shape = MaterialTheme.shapes.large,
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                    ),
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                modifier = Modifier.weight(1f),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.SmartToy,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.secondary,
-                                )
-                                Column {
-                                    Text(
-                                        text = "Qo'shimcha: @BotFather Bot / Business",
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.SemiBold,
-                                    )
-                                    Text(
-                                        text = if (uiState.isRunning) {
-                                            uiState.statusText
-                                        } else {
-                                            "Bot tokeni yoki Telegram Business rejimi (ixtiyoriy)"
-                                        },
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                            }
-                            IconButton(
-                                onClick = { showBotTokenSection = !showBotTokenSection },
-                                modifier = Modifier
-                                    .minimumInteractiveComponentSize()
-                                    .testTag("toggle_botfather_section_button"),
-                            ) {
-                                Icon(
-                                    imageVector = if (showBotTokenSection) {
-                                        Icons.Filled.ExpandLess
-                                    } else {
-                                        Icons.Filled.ExpandMore
-                                    },
-                                    contentDescription = if (showBotTokenSection) {
-                                        "Yopish"
-                                    } else {
-                                        "Ochish"
-                                    },
-                                )
-                            }
-                        }
-
-                        AnimatedVisibility(visible = showBotTokenSection) {
-                            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
-
-                                OutlinedTextField(
-                                    value = tokenDraft,
-                                    onValueChange = {
-                                        tokenDraft = it
-                                        TelegramBotController.updateSettings(
-                                            context = context,
-                                            botToken = it,
-                                        )
-                                    },
-                                    label = { Text("Bot Token (@BotFather)") },
-                                    placeholder = { Text("123456789:ABCdef...") },
-                                    singleLine = true,
-                                    visualTransformation = if (showToken) {
-                                        VisualTransformation.None
-                                    } else {
-                                        PasswordVisualTransformation()
-                                    },
-                                    trailingIcon = {
-                                        IconButton(
-                                            onClick = { showToken = !showToken },
-                                            modifier = Modifier.minimumInteractiveComponentSize(),
-                                        ) {
-                                            Icon(
-                                                imageVector = if (showToken) {
-                                                    Icons.Filled.VisibilityOff
-                                                } else {
-                                                    Icons.Filled.Visibility
-                                                },
-                                                contentDescription = if (showToken) {
-                                                    "Tokenni yashirish"
-                                                } else {
-                                                    "Tokenni ko'rsatish"
-                                                },
-                                            )
-                                        }
-                                    },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .testTag("telegram_bot_token_input"),
-                                )
-
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    Button(
-                                        onClick = {
-                                            if (uiState.isRunning) {
-                                                TelegramBotController.stopBot(context)
-                                                onShowMessage("Telegram bot to'xtatildi.")
-                                            } else {
-                                                requestStartBot()
-                                            }
-                                        },
-                                        colors = if (uiState.isRunning) {
-                                            ButtonDefaults.buttonColors(
-                                                containerColor = MaterialTheme.colorScheme.error,
-                                                contentColor = MaterialTheme.colorScheme.onError,
-                                            )
-                                        } else {
-                                            ButtonDefaults.buttonColors()
-                                        },
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .heightIn(min = 48.dp)
-                                            .testTag("telegram_bot_toggle_button"),
-                                    ) {
-                                        Icon(
-                                            imageVector = if (uiState.isRunning) Icons.Filled.Stop else Icons.Filled.PlayArrow,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(18.dp),
-                                        )
-                                        Spacer(Modifier.width(6.dp))
-                                        Text(if (uiState.isRunning) "Botni To'xtatish" else "Botni Yoqish")
-                                    }
-
-                                    FilledTonalButton(
-                                        onClick = {
-                                            TelegramBotController.updateSettings(
-                                                context = context,
-                                                botToken = tokenDraft,
-                                            )
-                                            TelegramBotController.verifyConnection(context) { res ->
-                                                res.onSuccess { onShowMessage(it) }
-                                                    .onFailure { onShowMessage(it.localizedMessage ?: "Xatolik") }
-                                            }
-                                        },
-                                        enabled = !uiState.isTestingConnection,
-                                        modifier = Modifier
-                                            .heightIn(min = 48.dp)
-                                            .testTag("telegram_bot_verify_button"),
-                                    ) {
-                                        if (uiState.isTestingConnection) {
-                                            CircularProgressIndicator(
-                                                modifier = Modifier.size(18.dp),
-                                                strokeWidth = 2.dp,
-                                            )
-                                        } else {
-                                            Icon(
-                                                imageVector = Icons.Filled.CheckCircle,
-                                                contentDescription = null,
-                                                modifier = Modifier.size(18.dp),
-                                            )
-                                            Spacer(Modifier.width(6.dp))
-                                            Text("Tekshirish")
-                                        }
-                                    }
-                                }
-
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    OutlinedButton(
-                                        onClick = {
-                                            openTelegramTarget(
-                                                tgUri = "tg://resolve?domain=BotFather",
-                                                webUrl = "https://t.me/BotFather",
-                                            )
-                                        },
-                                        modifier = Modifier
-                                            .heightIn(min = 48.dp)
-                                            .testTag("open_botfather_button"),
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Filled.OpenInNew,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(16.dp),
-                                        )
-                                        Spacer(Modifier.width(6.dp))
-                                        Text("BotFather")
-                                    }
-
-                                    if (uiState.config.botUsername.isNotBlank()) {
-                                        OutlinedButton(
-                                            onClick = {
-                                                openTelegramTarget(
-                                                    tgUri = "tg://resolve?domain=${uiState.config.botUsername}",
-                                                    webUrl = "https://t.me/${uiState.config.botUsername}",
-                                                )
-                                            },
-                                            modifier = Modifier
-                                                .heightIn(min = 48.dp)
-                                                .testTag("open_telegram_bot_button"),
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Filled.OpenInNew,
-                                                contentDescription = null,
-                                                modifier = Modifier.size(16.dp),
-                                            )
-                                            Spacer(Modifier.width(6.dp))
-                                            Text("@${uiState.config.botUsername}")
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
                 }
             }
 
@@ -665,21 +691,223 @@ fun TelegramBotScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun PersonalTelegramHeroCard(
-    isAccessGranted: Boolean,
-    isListenerConnected: Boolean,
-    personalAutoReplyEnabled: Boolean,
-    personalStatusText: String,
+private fun AdminAndWorkspaceCard(
+    config: TelegramBotConfig,
+    isSendingBriefing: Boolean,
+    onCopyAdminCommand: () -> Unit,
+    onClearOwner: () -> Unit,
+    onToggleDailyBriefing: (Boolean) -> Unit,
+    onSelectBriefingHour: (Int) -> Unit,
+    onSendBriefingNow: () -> Unit,
+) {
+    Card(
+        shape = MaterialTheme.shapes.large,
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+        ),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.AdminPanelSettings,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                    )
+                    Text(
+                        text = "Admin, Kunlik Reja, Gmail va Drive",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                if (config.ownerUserId != 0L) {
+                    TextButton(
+                        onClick = onClearOwner,
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("clear_bot_owner_button"),
+                    ) {
+                        Text("Uzish")
+                    }
+                }
+            }
+
+            if (config.ownerUserId == 0L) {
+                Text(
+                    text = "Bot sizning Gmail xabarlaringizni, Drive fayllaringizni va kunlik rejalaringizni faqat sizga yuborishi uchun Telegramdan botingizga quyidagi buyruqni yuboring (yoki pastdagi Chatlar ro'yxatidan o'zingizni Admin qiling):",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Surface(
+                    shape = MaterialTheme.shapes.medium,
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "/admin ${config.pairingCode}",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        FilledTonalButton(
+                            onClick = onCopyAdminCommand,
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("copy_admin_command_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.ContentCopy,
+                                contentDescription = "Nusxalash",
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text("Nusxalash")
+                        }
+                    }
+                }
+            } else {
+                Surface(
+                    shape = MaterialTheme.shapes.medium,
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = "Tasdiqlangan Admin: ${config.ownerName.ifBlank { "Egasi" }} (ID: ${config.ownerUserId})",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            text = "Telegramda botga bemalol yozing: 'bugungi rejalarim', 'gmail xabarlarimni yubor', 'drive dan ... faylni tashla' yoki rasm yuboring!",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.CalendarMonth,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Column {
+                            Text(
+                                text = "Kunlik rejalarni Telegramga yuborish",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                text = "Har kuni soat ${config.dailyBriefingHour}:00 da avtomatik",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    Switch(
+                        checked = config.dailyBriefingEnabled,
+                        onCheckedChange = onToggleDailyBriefing,
+                        modifier = Modifier.testTag("daily_briefing_switch"),
+                    )
+                }
+
+                if (config.dailyBriefingEnabled) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        listOf(7, 8, 9, 10).forEach { hour ->
+                            FilterChip(
+                                selected = config.dailyBriefingHour == hour,
+                                onClick = { onSelectBriefingHour(hour) },
+                                label = { Text("${hour}:00") },
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("briefing_hour_$hour"),
+                            )
+                        }
+                    }
+                }
+
+                FilledTonalButton(
+                    onClick = onSendBriefingNow,
+                    enabled = !isSendingBriefing,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("send_briefing_now_button"),
+                ) {
+                    if (isSendingBriefing) {
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Yuborilmoqda...")
+                    } else {
+                        Icon(
+                            imageVector = Icons.Filled.Send,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("Bugungi rejalarni hozir Telegramga yuborish")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BotStatusHeroCard(
+    isRunning: Boolean,
+    statusText: String,
+    botUsername: String,
+    botName: String,
     activeChatsCount: Int,
     repliedCount: Int,
+    activeBusinessConnections: Int,
     lastError: String?,
-    onTogglePersonalAutoReply: (Boolean) -> Unit,
-    onOpenNotificationAccess: () -> Unit,
+    onToggleBot: () -> Unit,
+    onOpenBot: (String) -> Unit,
 ) {
-    val isActiveNow = isAccessGranted && personalAutoReplyEnabled
     val gradient = Brush.linearGradient(
-        colors = if (isActiveNow) {
+        colors = if (isRunning) {
             listOf(
                 MaterialTheme.colorScheme.primaryContainer,
                 MaterialTheme.colorScheme.secondaryContainer,
@@ -718,7 +946,7 @@ private fun PersonalTelegramHeroCard(
                             .size(48.dp)
                             .clip(CircleShape)
                             .background(
-                                if (isActiveNow) {
+                                if (isRunning) {
                                     MaterialTheme.colorScheme.primary
                                 } else {
                                     MaterialTheme.colorScheme.surfaceVariant
@@ -727,9 +955,9 @@ private fun PersonalTelegramHeroCard(
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
-                            imageVector = Icons.Filled.NotificationsActive,
-                            contentDescription = "Shaxsiy Telegram Avto-Javob",
-                            tint = if (isActiveNow) {
+                            imageVector = Icons.Filled.SmartToy,
+                            contentDescription = "Telegram AI Bot",
+                            tint = if (isRunning) {
                                 MaterialTheme.colorScheme.onPrimary
                             } else {
                                 MaterialTheme.colorScheme.onSurfaceVariant
@@ -738,15 +966,15 @@ private fun PersonalTelegramHeroCard(
                     }
                     Column {
                         Text(
-                            text = "Shaxsiy Telegram Avto-Javob",
+                            text = botName.ifBlank { "Telegram AI Bot" },
                             style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                         Text(
-                            text = "Sizga yozgan odamlarga AI javob beradi",
-                            style = MaterialTheme.typography.bodySmall,
+                            text = if (botUsername.isNotBlank()) "@$botUsername" else "Token kiritilmagan",
+                            style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
@@ -754,21 +982,17 @@ private fun PersonalTelegramHeroCard(
 
                 Surface(
                     shape = RoundedCornerShape(50),
-                    color = if (isActiveNow) {
+                    color = if (isRunning) {
                         MaterialTheme.colorScheme.primary
                     } else {
                         MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)
                     },
                 ) {
                     Text(
-                        text = when {
-                            !isAccessGranted -> "Ruxsat kerak"
-                            isActiveNow -> "Faol"
-                            else -> "O'chirilgan"
-                        },
+                        text = if (isRunning) "Faol" else "To'xtatilgan",
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.SemiBold,
-                        color = if (isActiveNow) {
+                        color = if (isRunning) {
                             MaterialTheme.colorScheme.onPrimary
                         } else {
                             MaterialTheme.colorScheme.onSurface
@@ -779,7 +1003,7 @@ private fun PersonalTelegramHeroCard(
             }
 
             Text(
-                text = personalStatusText,
+                text = statusText,
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -795,69 +1019,17 @@ private fun PersonalTelegramHeroCard(
                 )
                 Text(text = "•", style = MaterialTheme.typography.labelLarge)
                 Text(
-                    text = "Avto-javoblar: $repliedCount",
+                    text = "Javoblar: $repliedCount",
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.Medium,
                 )
-                if (isAccessGranted && isListenerConnected) {
+                if (activeBusinessConnections > 0) {
                     Text(text = "•", style = MaterialTheme.typography.labelLarge)
                     Text(
-                        text = "Ulangan ✓",
+                        text = "Business: $activeBusinessConnections",
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.primary,
-                        fontWeight = FontWeight.SemiBold,
                     )
-                }
-            }
-
-            if (isAccessGranted) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Telegramimga yozganlarga avto-javob",
-                            style = MaterialTheme.typography.bodyLarge,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Text(
-                            text = "Telegram bildirishnomalari yoqilgan bo'lishi kerak",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    Switch(
-                        checked = personalAutoReplyEnabled,
-                        onCheckedChange = onTogglePersonalAutoReply,
-                        modifier = Modifier.testTag("personal_telegram_auto_reply_switch"),
-                    )
-                }
-            } else {
-                Surface(
-                    shape = MaterialTheme.shapes.medium,
-                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f),
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Text(
-                            text = "Qanday ishlaydi (Premium shart emas):",
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        Text(
-                            text = "Pastdagi tugmani bosing → 'Shaftoli Agent' (Shaftoli Telegram Avto-Javob) ruxsatini yoqing. Shundan so'ng shaxsiy Telegramingizga yozgan har bir kishiga sizning nomingizdan AI javob yozadi.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
                 }
             }
 
@@ -888,33 +1060,61 @@ private fun PersonalTelegramHeroCard(
                 }
             }
 
-            Button(
-                onClick = onOpenNotificationAccess,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp)
-                    .testTag("telegram_notification_access_button"),
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Icon(
-                    imageVector = Icons.Filled.Security,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp),
-                )
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    if (isAccessGranted) {
-                        "Bildirishnoma Ruxsati Sozlamalari ✓"
+                Button(
+                    onClick = onToggleBot,
+                    colors = if (isRunning) {
+                        ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.error,
+                            contentColor = MaterialTheme.colorScheme.onError,
+                        )
                     } else {
-                        "Telegram Xabarlariga Ruxsat Berish"
+                        ButtonDefaults.buttonColors()
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("telegram_bot_toggle_button"),
+                ) {
+                    Icon(
+                        imageVector = if (isRunning) Icons.Filled.Stop else Icons.Filled.PlayArrow,
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(if (isRunning) "Botni To'xtatish" else "Botni Yoqish")
+                }
+
+                if (botUsername.isNotBlank()) {
+                    OutlinedButton(
+                        onClick = { onOpenBot(botUsername) },
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("open_telegram_bot_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.OpenInNew,
+                            contentDescription = "Telegramda ochish",
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("Ochish")
                     }
-                )
+                }
             }
         }
     }
 }
 
 @Composable
-private fun TelegramChatThreadCard(thread: TelegramChatThreadSummary) {
+private fun TelegramChatThreadCard(
+    thread: TelegramChatThreadSummary,
+    isCurrentOwner: Boolean,
+    onAssignOwner: () -> Unit,
+) {
     Card(
         shape = MaterialTheme.shapes.large,
         colors = CardDefaults.cardColors(
@@ -963,10 +1163,10 @@ private fun TelegramChatThreadCard(thread: TelegramChatThreadSummary) {
                 ) {
                     Surface(
                         shape = RoundedCornerShape(50),
-                        color = if (thread.sourceTag == "Shaxsiy Telegram") {
-                            MaterialTheme.colorScheme.primaryContainer
-                        } else {
+                        color = if (thread.sourceTag == "TG Business") {
                             MaterialTheme.colorScheme.secondaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.primaryContainer
                         },
                     ) {
                         Text(
@@ -1000,10 +1200,34 @@ private fun TelegramChatThreadCard(thread: TelegramChatThreadSummary) {
                 )
             } else {
                 Text(
-                    text = "AI avto-javob: ${thread.lastAiReply}",
+                    text = "AI javobi: ${thread.lastAiReply}",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.primary,
                 )
+            }
+
+            if (isCurrentOwner) {
+                Text(
+                    text = "Tasdiqlangan Admin ✓",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            } else if (!thread.isGroupChat && thread.senderId > 0L && thread.sourceTag == "Bot Chat") {
+                TextButton(
+                    onClick = onAssignOwner,
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("assign_owner_${thread.chatKey}"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.AdminPanelSettings,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text("Admin qilish (Gmail / Drive / Reja uchun)")
+                }
             }
         }
     }
@@ -1063,10 +1287,10 @@ private fun TelegramLogCard(log: TelegramChatLogItem) {
                 ) {
                     Surface(
                         shape = RoundedCornerShape(50),
-                        color = if (log.sourceTag == "Shaxsiy Telegram") {
-                            MaterialTheme.colorScheme.primaryContainer
-                        } else {
+                        color = if (log.sourceTag == "TG Business") {
                             MaterialTheme.colorScheme.secondaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.primaryContainer
                         },
                     ) {
                         Text(

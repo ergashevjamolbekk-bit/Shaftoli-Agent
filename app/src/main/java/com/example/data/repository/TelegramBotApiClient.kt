@@ -4,6 +4,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -30,10 +32,13 @@ data class TelegramUpdateItem(
     val chatTitle: String,
     val chatType: String,
     val messageId: Long,
+    val messageThreadId: Int?,
     val senderId: Long,
     val senderName: String,
     val senderUsername: String?,
     val text: String,
+    val photoFileId: String?,
+    val photoMimeType: String?,
     val businessConnectionId: String?,
     val isGroupChat: Boolean,
     val timestampSec: Long,
@@ -48,10 +53,15 @@ data class TelegramUpdatesBatch(
 class TelegramBotApiClient(
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(35, TimeUnit.SECONDS)
-        .writeTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
+        .writeTimeout(45, TimeUnit.SECONDS)
         .build(),
 ) {
+    companion object {
+        private const val GROUP_ANONYMOUS_BOT_ID = 1087968824L
+        private const val MAX_TELEGRAM_IMAGE_BYTES = 15 * 1024 * 1024
+    }
+
     private val businessConnectionOwners = ConcurrentHashMap<String, Long>()
     private val activeBusinessConnectionsSet = ConcurrentHashMap.newKeySet<String>()
 
@@ -59,6 +69,11 @@ class TelegramBotApiClient(
         val cleanToken = botToken.trim()
         require(cleanToken.contains(":")) { "Bot tokeni noto'g'ri formatda (Masalan: 123456:ABC...)." }
         return "https://api.telegram.org/bot$cleanToken/$method"
+    }
+
+    private fun fileDownloadUrl(botToken: String, filePath: String): String {
+        val cleanToken = botToken.trim()
+        return "https://api.telegram.org/file/bot$cleanToken/$filePath"
     }
 
     private fun executeGet(url: String): JSONObject {
@@ -111,6 +126,36 @@ class TelegramBotApiClient(
             put("drop_pending_updates", dropPendingUpdates)
         }
         executePostJson(baseUrl(botToken, "deleteWebhook"), payload)
+    }
+
+    suspend fun downloadTelegramFile(botToken: String, fileId: String): ByteArray = withContext(Dispatchers.IO) {
+        val infoUrl = baseUrl(botToken, "getFile")
+            .toHttpUrl()
+            .newBuilder()
+            .addQueryParameter("file_id", fileId)
+            .build()
+            .toString()
+        val infoJson = executeGet(infoUrl)
+        val filePath = infoJson.optJSONObject("result")?.optString("file_path")
+            ?.takeIf { it.isNotBlank() }
+            ?: throw IOException("Telegram rasm fayl yo'li topilmadi.")
+
+        val req = Request.Builder().url(fileDownloadUrl(botToken, filePath)).get().build()
+        httpClient.newCall(req).execute().use { response ->
+            if (!response.isSuccessful) {
+                throw IOException("Telegramdan rasmni yuklab bo'lmadi (HTTP ${response.code}).")
+            }
+            val body = response.body ?: throw IOException("Bo'sh rasm javobi.")
+            val len = body.contentLength()
+            if (len > MAX_TELEGRAM_IMAGE_BYTES) {
+                throw IOException("Rasm hajmi juda katta (maksimal 15 MB).")
+            }
+            val bytes = body.bytes()
+            if (bytes.size > MAX_TELEGRAM_IMAGE_BYTES) {
+                throw IOException("Rasm hajmi 15 MB dan oshib ketdi.")
+            }
+            bytes
+        }
     }
 
     suspend fun getUpdates(
@@ -177,14 +222,16 @@ class TelegramBotApiClient(
 
             if (msg.has("sender_business_bot")) continue
             val fromObj = msg.optJSONObject("from") ?: continue
-            if (fromObj.optBoolean("is_bot", false)) continue
+            val senderId = fromObj.optLong("id", 0L)
+            val isAnonGroupAdmin = senderId == GROUP_ANONYMOUS_BOT_ID
+            // Skip real bots, but allow GroupAnonymousBot (human group admins posting anonymously)
+            if (fromObj.optBoolean("is_bot", false) && !isAnonGroupAdmin) continue
 
             val chatObj = msg.optJSONObject("chat") ?: continue
             val chatId = chatObj.optLong("id", 0L)
             if (chatId == 0L) continue
             val chatType = chatObj.optString("type", "private").ifBlank { "private" }
             if (chatType == "channel") continue
-            val senderId = fromObj.optLong("id", 0L)
 
             if (businessConnectionId != null) {
                 val knownOwnerId = businessConnectionOwners[businessConnectionId]
@@ -193,14 +240,41 @@ class TelegramBotApiClient(
                 }
             }
 
-            val text = msg.optString("text").takeIf { it.isNotBlank() }
+            // Extract largest photo OR image document
+            var photoFileId: String? = null
+            var photoMimeType: String? = null
+            val photosArr = msg.optJSONArray("photo")
+            if (photosArr != null && photosArr.length() > 0) {
+                val bestPhoto = photosArr.optJSONObject(photosArr.length() - 1)
+                photoFileId = bestPhoto?.optString("file_id")?.takeIf { it.isNotBlank() }
+                if (photoFileId != null) {
+                    photoMimeType = "image/jpeg"
+                }
+            }
+            if (photoFileId == null) {
+                val docObj = msg.optJSONObject("document")
+                val docMime = docObj?.optString("mime_type").orEmpty()
+                if (docMime.startsWith("image/")) {
+                    photoFileId = docObj?.optString("file_id")?.takeIf { it.isNotBlank() }
+                    photoMimeType = docMime
+                }
+            }
+
+            val rawText = msg.optString("text").takeIf { it.isNotBlank() }
                 ?: msg.optString("caption").takeIf { it.isNotBlank() }
-                ?: continue
+                ?: ""
+
+            if (rawText.isBlank() && photoFileId == null) continue
 
             val firstName = fromObj.optString("first_name", "").trim()
             val lastName = fromObj.optString("last_name", "").trim()
-            val senderName = listOf(firstName, lastName).filter { it.isNotBlank() }.joinToString(" ")
-                .ifBlank { fromObj.optString("username").takeIf { it.isNotBlank() } ?: "Telegram foydalanuvchi" }
+            val senderChatTitle = msg.optJSONObject("sender_chat")?.optString("title")?.trim()
+            val senderName = if (isAnonGroupAdmin && !senderChatTitle.isNullOrBlank()) {
+                senderChatTitle
+            } else {
+                listOf(firstName, lastName).filter { it.isNotBlank() }.joinToString(" ")
+                    .ifBlank { fromObj.optString("username").takeIf { it.isNotBlank() } ?: "Telegram foydalanuvchi" }
+            }
 
             val isGroup = chatType == "group" || chatType == "supergroup"
             val chatTitle = if (isGroup) {
@@ -208,6 +282,7 @@ class TelegramBotApiClient(
             } else {
                 senderName
             }
+            val threadId = msg.optInt("message_thread_id", 0).takeIf { it > 0 }
 
             messages.add(
                 TelegramUpdateItem(
@@ -216,10 +291,13 @@ class TelegramBotApiClient(
                     chatTitle = chatTitle,
                     chatType = chatType,
                     messageId = msg.optLong("message_id", 0L),
+                    messageThreadId = threadId,
                     senderId = senderId,
                     senderName = senderName,
                     senderUsername = fromObj.optString("username").takeIf { it.isNotBlank() },
-                    text = text.trim(),
+                    text = rawText.trim(),
+                    photoFileId = photoFileId,
+                    photoMimeType = photoMimeType,
                     businessConnectionId = businessConnectionId,
                     isGroupChat = isGroup,
                     timestampSec = msg.optLong("date", System.currentTimeMillis() / 1000L),
@@ -239,12 +317,16 @@ class TelegramBotApiClient(
         botToken: String,
         chatId: Long,
         action: String = "typing",
+        messageThreadId: Int? = null,
         businessConnectionId: String? = null,
     ) = withContext(Dispatchers.IO) {
         runCatching {
             val payload = JSONObject().apply {
                 put("chat_id", chatId)
                 put("action", action)
+                if (messageThreadId != null && messageThreadId > 0) {
+                    put("message_thread_id", messageThreadId)
+                }
                 if (!businessConnectionId.isNullOrBlank() && businessConnectionId != "business") {
                     put("business_connection_id", businessConnectionId)
                 }
@@ -258,6 +340,7 @@ class TelegramBotApiClient(
         chatId: Long,
         text: String,
         replyToMessageId: Long? = null,
+        messageThreadId: Int? = null,
         businessConnectionId: String? = null,
     ) = withContext(Dispatchers.IO) {
         val cleanText = text.trim().ifBlank { return@withContext }
@@ -266,6 +349,9 @@ class TelegramBotApiClient(
             val payload = JSONObject().apply {
                 put("chat_id", chatId)
                 put("text", chunk)
+                if (messageThreadId != null && messageThreadId > 0) {
+                    put("message_thread_id", messageThreadId)
+                }
                 if (!businessConnectionId.isNullOrBlank() && businessConnectionId != "business") {
                     put("business_connection_id", businessConnectionId)
                 }
@@ -282,6 +368,59 @@ class TelegramBotApiClient(
                 } else {
                     throw e
                 }
+            }
+        }
+    }
+
+    suspend fun sendDocument(
+        botToken: String,
+        chatId: Long,
+        fileName: String,
+        mimeType: String,
+        bytes: ByteArray,
+        caption: String? = null,
+        replyToMessageId: Long? = null,
+        messageThreadId: Int? = null,
+        businessConnectionId: String? = null,
+    ) = withContext(Dispatchers.IO) {
+        fun buildAndExecute(includeReply: Boolean) {
+            val mediaType = mimeType.toMediaTypeOrNull() ?: "application/octet-stream".toMediaType()
+            val bodyBuilder = MultipartBody.Builder()
+                .setType(MultipartBody.FORM)
+                .addFormDataPart("chat_id", chatId.toString())
+                .addFormDataPart("document", fileName, bytes.toRequestBody(mediaType))
+            if (!caption.isNullOrBlank()) {
+                bodyBuilder.addFormDataPart("caption", caption.take(1000))
+            }
+            if (messageThreadId != null && messageThreadId > 0) {
+                bodyBuilder.addFormDataPart("message_thread_id", messageThreadId.toString())
+            }
+            if (!businessConnectionId.isNullOrBlank() && businessConnectionId != "business") {
+                bodyBuilder.addFormDataPart("business_connection_id", businessConnectionId)
+            }
+            if (includeReply && replyToMessageId != null && replyToMessageId > 0L) {
+                bodyBuilder.addFormDataPart(
+                    "reply_parameters",
+                    JSONObject().apply { put("message_id", replyToMessageId) }.toString(),
+                )
+            }
+            val request = Request.Builder()
+                .url(baseUrl(botToken, "sendDocument"))
+                .post(bodyBuilder.build())
+                .build()
+            httpClient.newCall(request).execute().use { response ->
+                val raw = response.body?.string().orEmpty()
+                parseTelegramResponse(response.code, raw)
+            }
+        }
+
+        try {
+            buildAndExecute(includeReply = replyToMessageId != null && replyToMessageId > 0L)
+        } catch (e: IOException) {
+            if (replyToMessageId != null && replyToMessageId > 0L) {
+                buildAndExecute(includeReply = false)
+            } else {
+                throw e
             }
         }
     }

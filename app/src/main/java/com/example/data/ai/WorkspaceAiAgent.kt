@@ -596,6 +596,7 @@ class WorkspaceAiAgent {
         incomingText: String,
         chatHistory: List<Pair<String, String>>,
         botPersonaPrompt: String,
+        workspaceContext: String? = null,
         languageCode: String = "uz",
     ): String {
         val sysPrompt = buildString {
@@ -612,7 +613,7 @@ class WorkspaceAiAgent {
             appendLine("\nRules:")
             appendLine("- Reply naturally in the same language the user writes in (default to ${languageDisplayName(languageCode)}).")
             appendLine("- Keep replies conversational, helpful, clear, and concise (suitable for Telegram chat).")
-            appendLine("- Do NOT claim you executed device actions or accessed private files unless explicitly stated in the owner instructions.")
+            appendLine("- When live Google Workspace data (Gmail, Drive, or Calendar) is provided, summarize it clearly and accurately without inventing details.")
         }
 
         val primary = Firebase.ai.generativeModel(
@@ -635,7 +636,14 @@ class WorkspaceAiAgent {
                 text(text.take(2500))
             }
         }
-        val prompt = "Foydalanuvchi ($senderName): ${incomingText.take(3500)}"
+        val prompt = buildString {
+            if (!workspaceContext.isNullOrBlank()) {
+                appendLine("=== LIVE GOOGLE WORKSPACE DATA ===")
+                appendLine(workspaceContext.take(12_000))
+                appendLine("=== END DATA ===\n")
+            }
+            append("Foydalanuvchi ($senderName): ${incomingText.take(3500)}")
+        }
 
         suspend fun askModel(model: GenerativeModel, timeoutMs: Long): String = withTimeout(timeoutMs) {
             val sb = StringBuilder()
@@ -661,6 +669,93 @@ class WorkspaceAiAgent {
         }
 
         return reply.ifBlank { "Assalomu alaykum! Xabaringizni oldim, hozircha javob bera olmadim." }
+    }
+
+    suspend fun generateTelegramImageReply(
+        senderName: String,
+        chatTitle: String,
+        isGroupChat: Boolean,
+        imageBytes: ByteArray,
+        imageMimeType: String,
+        captionPrompt: String,
+        chatHistory: List<Pair<String, String>>,
+        botPersonaPrompt: String,
+        languageCode: String = "uz",
+    ): String {
+        val sysPrompt = buildString {
+            appendLine("You are an AI assistant analyzing images sent in Telegram chats.")
+            if (isGroupChat) {
+                appendLine("You are replying in a Telegram group chat named '$chatTitle' to user '$senderName'.")
+            } else {
+                appendLine("You are replying to Telegram user '$senderName'.")
+            }
+            if (botPersonaPrompt.isNotBlank()) {
+                appendLine("\nOwner instructions & persona:")
+                appendLine(botPersonaPrompt.trim())
+            }
+            appendLine("\nRules:")
+            appendLine("- Analyze the image carefully (read any text/OCR, equations, charts, UI, documents, or objects) and answer in ${languageDisplayName(languageCode)} (or the caption's language).")
+            appendLine("- Be clear, helpful, and concise for Telegram chat.")
+        }
+
+        val primary = Firebase.ai.generativeModel(
+            modelName = PRIMARY_MODEL,
+            generationConfig = generationConfig {
+                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.LOW }
+            },
+            systemInstruction = content { text(sysPrompt) },
+        )
+        val fallback = Firebase.ai.generativeModel(
+            modelName = FALLBACK_MODEL,
+            generationConfig = generationConfig {
+                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.MINIMAL }
+            },
+            systemInstruction = content { text(sysPrompt) },
+        )
+
+        val userTask = captionPrompt.trim().ifBlank {
+            "Ushbu rasmni batafsil tahlil qilib ber: rasmda nima bor, agar matn yoki masala bo'lsa uni o'qib tushuntir."
+        }
+        val bitmap = decodeScaledBitmap(imageBytes, maxDim = 2048)
+        val promptContent = content {
+            if (bitmap != null) {
+                image(bitmap)
+            } else {
+                inlineData(imageBytes, imageMimeType.ifBlank { "image/jpeg" })
+            }
+            text("Foydalanuvchi ($senderName) rasm yubordi.\nVazifa: $userTask")
+        }
+
+        val historyContents = chatHistory.takeLast(4).map { (role, text) ->
+            content(if (role == "model") "model" else "user") {
+                text(text.take(1500))
+            }
+        }
+
+        suspend fun askVision(model: GenerativeModel, timeoutMs: Long): String = withTimeout(timeoutMs) {
+            val sb = StringBuilder()
+            val chat = model.startChat(history = historyContents)
+            chat.sendMessageStream(promptContent).collect { chunk ->
+                sb.append(chunk.text.orEmpty())
+            }
+            sb.toString().trim()
+        }
+
+        val reply = try {
+            askVision(primary, PRIMARY_TIMEOUT_MS)
+        } catch (e: CancellationException) {
+            if (e is TimeoutCancellationException) {
+                Log.w(TAG, "Primary Telegram vision model timed out; using fallback")
+                askVision(fallback, FALLBACK_TIMEOUT_MS)
+            } else {
+                throw e
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Primary Telegram vision model failed (${e.message}); retrying fallback model")
+            askVision(fallback, FALLBACK_TIMEOUT_MS)
+        }
+
+        return reply.ifBlank { "Rasmni ko'rdim, lekin tahlil matnini tuza olmadim." }
     }
 
     private fun extractReadableDocumentText(bytes: ByteArray, mimeType: String): String {
