@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">Shaftoli Agent</string>
+    <string name="telegram_auto_reply_service_label">Shaftoli Telegram Avto-Javob</string>
 </resources>

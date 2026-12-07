@@ -10,6 +10,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 class TelegramBotAuthException(message: String) : IOException(message)
@@ -20,18 +21,20 @@ data class TelegramBotInfo(
     val firstName: String,
     val username: String,
     val canReadAllGroupMessages: Boolean,
+    val canConnectToBusiness: Boolean,
 )
 
 data class TelegramUpdateItem(
     val updateId: Long,
     val chatId: Long,
     val chatTitle: String,
-    val chatType: String, // "private", "group", "supergroup"
+    val chatType: String,
     val messageId: Long,
     val senderId: Long,
     val senderName: String,
     val senderUsername: String?,
     val text: String,
+    val businessConnectionId: String?,
     val isGroupChat: Boolean,
     val timestampSec: Long,
 )
@@ -39,6 +42,7 @@ data class TelegramUpdateItem(
 data class TelegramUpdatesBatch(
     val messages: List<TelegramUpdateItem>,
     val nextOffset: Long,
+    val activeBusinessConnections: Int,
 )
 
 class TelegramBotApiClient(
@@ -48,6 +52,8 @@ class TelegramBotApiClient(
         .writeTimeout(15, TimeUnit.SECONDS)
         .build(),
 ) {
+    private val businessConnectionOwners = ConcurrentHashMap<String, Long>()
+    private val activeBusinessConnectionsSet = ConcurrentHashMap.newKeySet<String>()
 
     private fun baseUrl(botToken: String, method: String): String {
         val cleanToken = botToken.trim()
@@ -96,6 +102,7 @@ class TelegramBotApiClient(
             firstName = res.optString("first_name", "Telegram Bot"),
             username = res.optString("username", ""),
             canReadAllGroupMessages = res.optBoolean("can_read_all_group_messages", false),
+            canConnectToBusiness = res.optBoolean("can_connect_to_business", false),
         )
     }
 
@@ -113,6 +120,8 @@ class TelegramBotApiClient(
     ): TelegramUpdatesBatch = withContext(Dispatchers.IO) {
         val allowedUpdates = JSONArray()
             .put("message")
+            .put("business_message")
+            .put("business_connection")
             .toString()
 
         val url = baseUrl(botToken, "getUpdates")
@@ -128,6 +137,7 @@ class TelegramBotApiClient(
         val arr = root.optJSONArray("result") ?: return@withContext TelegramUpdatesBatch(
             messages = emptyList(),
             nextOffset = offset,
+            activeBusinessConnections = activeBusinessConnectionsSet.size,
         )
 
         var maxUpdateId = offset - 1
@@ -140,7 +150,32 @@ class TelegramBotApiClient(
                 maxUpdateId = updateId
             }
 
-            val msg = upd.optJSONObject("message") ?: continue
+            val bizConn = upd.optJSONObject("business_connection")
+            if (bizConn != null) {
+                val connId = bizConn.optString("id")
+                val ownerId = bizConn.optJSONObject("user")?.optLong("id", 0L) ?: 0L
+                val isEnabled = bizConn.optBoolean("is_enabled", true)
+                if (connId.isNotBlank()) {
+                    if (isEnabled) {
+                        activeBusinessConnectionsSet.add(connId)
+                        if (ownerId > 0L) businessConnectionOwners[connId] = ownerId
+                    } else {
+                        activeBusinessConnectionsSet.remove(connId)
+                    }
+                }
+                continue
+            }
+
+            val bizMsg = upd.optJSONObject("business_message")
+            val stdMsg = upd.optJSONObject("message")
+            val msg = bizMsg ?: stdMsg ?: continue
+            val businessConnectionId = msg.optString("business_connection_id").takeIf { it.isNotBlank() }
+                ?: if (bizMsg != null) "business" else null
+            if (businessConnectionId != null) {
+                activeBusinessConnectionsSet.add(businessConnectionId)
+            }
+
+            if (msg.has("sender_business_bot")) continue
             val fromObj = msg.optJSONObject("from") ?: continue
             if (fromObj.optBoolean("is_bot", false)) continue
 
@@ -149,6 +184,14 @@ class TelegramBotApiClient(
             if (chatId == 0L) continue
             val chatType = chatObj.optString("type", "private").ifBlank { "private" }
             if (chatType == "channel") continue
+            val senderId = fromObj.optLong("id", 0L)
+
+            if (businessConnectionId != null) {
+                val knownOwnerId = businessConnectionOwners[businessConnectionId]
+                if ((knownOwnerId != null && senderId == knownOwnerId) || (chatType == "private" && senderId != chatId)) {
+                    continue
+                }
+            }
 
             val text = msg.optString("text").takeIf { it.isNotBlank() }
                 ?: msg.optString("caption").takeIf { it.isNotBlank() }
@@ -173,10 +216,11 @@ class TelegramBotApiClient(
                     chatTitle = chatTitle,
                     chatType = chatType,
                     messageId = msg.optLong("message_id", 0L),
-                    senderId = fromObj.optLong("id", 0L),
+                    senderId = senderId,
                     senderName = senderName,
                     senderUsername = fromObj.optString("username").takeIf { it.isNotBlank() },
                     text = text.trim(),
+                    businessConnectionId = businessConnectionId,
                     isGroupChat = isGroup,
                     timestampSec = msg.optLong("date", System.currentTimeMillis() / 1000L),
                 )
@@ -187,6 +231,7 @@ class TelegramBotApiClient(
         TelegramUpdatesBatch(
             messages = messages,
             nextOffset = nextOffset,
+            activeBusinessConnections = activeBusinessConnectionsSet.size,
         )
     }
 
@@ -194,11 +239,15 @@ class TelegramBotApiClient(
         botToken: String,
         chatId: Long,
         action: String = "typing",
+        businessConnectionId: String? = null,
     ) = withContext(Dispatchers.IO) {
         runCatching {
             val payload = JSONObject().apply {
                 put("chat_id", chatId)
                 put("action", action)
+                if (!businessConnectionId.isNullOrBlank() && businessConnectionId != "business") {
+                    put("business_connection_id", businessConnectionId)
+                }
             }
             executePostJson(baseUrl(botToken, "sendChatAction"), payload)
         }
@@ -209,6 +258,7 @@ class TelegramBotApiClient(
         chatId: Long,
         text: String,
         replyToMessageId: Long? = null,
+        businessConnectionId: String? = null,
     ) = withContext(Dispatchers.IO) {
         val cleanText = text.trim().ifBlank { return@withContext }
         val chunks = cleanText.chunked(3900)
@@ -216,6 +266,9 @@ class TelegramBotApiClient(
             val payload = JSONObject().apply {
                 put("chat_id", chatId)
                 put("text", chunk)
+                if (!businessConnectionId.isNullOrBlank() && businessConnectionId != "business") {
+                    put("business_connection_id", businessConnectionId)
+                }
                 if (idx == 0 && replyToMessageId != null && replyToMessageId > 0L) {
                     put("reply_parameters", JSONObject().apply { put("message_id", replyToMessageId) })
                 }
