@@ -1,0 +1,15 @@
+[Unit]
+Description=24/7 Telegram AI Bot Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/telegram-ai-bot
+ExecStart=/opt/telegram-ai-bot/venv/bin/python /opt/telegram-ai-bot/bot.py
+Restart=always
+RestartSec=5
+EnvironmentFile=/opt/telegram-ai-bot/.env
+
+[Install]
+WantedBy=multi-user.target

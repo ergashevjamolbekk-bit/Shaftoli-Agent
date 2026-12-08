@@ -1,0 +1,613 @@
+#!/usr/bin/env python3
+"""
+24/7 Bulutli Server uchun Telegram AI Bot (Webhook + Polling + /health).
+
+Qo'llab-quvvatlaydi:
+  * 24/7 uzluksiz ishlash: avto-qayta ulanish (exponential backoff) + HTTP /health server
+  * Render, Railway, Google Cloud Run, Fly.io, Koyeb va Ubuntu VPS uchun tayyor
+  * Webhook rejimi (WEBHOOK_URL berilsa) yoki 24/7 Long-Polling rejimi
+  * Shaxsiy chatlar, Guruhlar va Telegram Business (business_message)
+  * Tezkor jonli yozish (SSE streaming + xabarni real vaqtda tahrirlash)
+  * Rasmlarni tahlil qilish (Vision: ChatGPT / Gemini / OpenRouter)
+  * Har bir chat uchun diskda saqlanadigan suhbat tarixi (data/history.json)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import logging
+import os
+import signal
+import sys
+import time
+from collections import defaultdict, deque
+from pathlib import Path
+from typing import Any
+
+from aiohttp import web
+from dotenv import load_dotenv
+from openai import AsyncOpenAI
+from telegram import Message, Update
+from telegram.constants import ChatAction
+from telegram.error import RetryAfter, TelegramError
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+
+# --------------------------------------------------------------------------
+# Sozlamalar (.env yoki bulutli server Environment Variables)
+# --------------------------------------------------------------------------
+load_dotenv()
+
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+AI_API_KEY = os.getenv("AI_API_KEY", "").strip()
+AI_BASE_URL = os.getenv("AI_BASE_URL", "https://api.openai.com/v1").strip()
+AI_MODEL = os.getenv("AI_MODEL", "gpt-4o-mini").strip()
+
+SYSTEM_PROMPT = os.getenv(
+    "SYSTEM_PROMPT",
+    (
+        "Siz foydalanuvchilarga yordam beradigan tezkor, aqlli va xushmuomala "
+        "assistentsiz. Foydalanuvchi qaysi tilda yozsa, o'sha tilda javob bering. "
+        "Javoblaringiz aniq, foydali va qisqa bo'lsin. Bilmasangiz, to'g'ridan-to'g'ri "
+        "ayting — hech qachon ma'lumotni o'ylab topmang."
+    ),
+).strip()
+
+REPLY_MODE = os.getenv("REPLY_MODE", "all").strip().lower()  # all | private_only | group_only | business_only
+GROUP_REPLY_ALL = os.getenv("GROUP_REPLY_ALL", "true").strip().lower() in ("1", "true", "yes")
+MAX_HISTORY_MESSAGES = int(os.getenv("MAX_HISTORY_MESSAGES", "20"))
+MAX_TOKENS = int(os.getenv("MAX_TOKENS", "900"))
+TEMPERATURE = float(os.getenv("TEMPERATURE", "0.6"))
+HISTORY_FILE = Path(os.getenv("HISTORY_FILE", "data/history.json"))
+
+# Bulutli server parametrlari
+HOST = os.getenv("HOST", "0.0.0.0").strip()
+PORT = int(os.getenv("PORT", "8080"))
+WEBHOOK_URL = os.getenv("WEBHOOK_URL", "").strip().rstrip("/")
+WEBHOOK_PATH = os.getenv("WEBHOOK_PATH", "/webhook").strip() or "/webhook"
+if not WEBHOOK_PATH.startswith("/"):
+    WEBHOOK_PATH = "/" + WEBHOOK_PATH
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
+
+TELEGRAM_MSG_LIMIT = 4000
+STREAM_EDIT_INTERVAL_SEC = 0.75
+MIN_FIRST_STREAM_CHARS = 24
+
+logging.basicConfig(
+    format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
+    level=logging.INFO,
+)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
+logger = logging.getLogger("telegram-cloud-bot")
+
+START_TIME = time.monotonic()
+
+
+# --------------------------------------------------------------------------
+# Suhbat tarixini diskda saqlash
+# --------------------------------------------------------------------------
+class HistoryStore:
+    """Har bir chat uchun xabarlar tarixini xotirada + diskda atomar saqlaydi."""
+
+    def __init__(self, path: Path, max_messages: int) -> None:
+        self.path = path
+        self.max_messages = max_messages
+        self._data: dict[str, deque[dict[str, str]]] = {}
+        self._load()
+
+    def _load(self) -> None:
+        if not self.path.exists():
+            return
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            for chat_key, messages in raw.items():
+                self._data[str(chat_key)] = deque(messages)
+            logger.info("Suhbat tarixi yuklandi: %s chat", len(self._data))
+        except Exception as exc:
+            logger.warning("Tarix faylini o'qib bo'lmadi (%s), yangidan boshlanadi", exc)
+
+    def _save(self) -> None:
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".tmp")
+            payload = {k: list(v) for k, v in self._data.items()}
+            tmp.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            tmp.replace(self.path)
+        except Exception as exc:
+            logger.warning("Tarixni saqlab bo'lmadi: %s", exc)
+
+    def get(self, chat_key: str) -> list[dict[str, str]]:
+        return list(self._data.get(chat_key, []))
+
+    def append(self, chat_key: str, role: str, content: str) -> None:
+        dq = self._data.setdefault(chat_key, deque())
+        dq.append({"role": role, "content": content})
+        while len(dq) > self.max_messages or (dq and dq[0]["role"] != "user"):
+            dq.popleft()
+        self._save()
+
+    def clear(self, chat_key: str) -> None:
+        self._data.pop(chat_key, None)
+        self._save()
+
+
+history = HistoryStore(HISTORY_FILE, MAX_HISTORY_MESSAGES)
+chat_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+ai_client = AsyncOpenAI(api_key=AI_API_KEY or "missing", base_url=AI_BASE_URL, timeout=60.0)
+
+
+# --------------------------------------------------------------------------
+# Yordamchi funksiyalar
+# --------------------------------------------------------------------------
+def chat_key_for(message: Message) -> str:
+    biz = getattr(message, "business_connection_id", None)
+    if biz:
+        return f"biz_{biz}_{message.chat_id}"
+    return str(message.chat_id)
+
+
+def split_message(text: str, limit: int = TELEGRAM_MSG_LIMIT) -> list[str]:
+    if len(text) <= limit:
+        return [text]
+    parts: list[str] = []
+    remaining = text
+    while len(remaining) > limit:
+        cut = remaining.rfind("\n", 0, limit)
+        if cut < limit // 2:
+            cut = remaining.rfind(" ", 0, limit)
+        if cut < limit // 2:
+            cut = limit
+        parts.append(remaining[:cut].rstrip())
+        remaining = remaining[cut:].lstrip()
+    if remaining:
+        parts.append(remaining)
+    return parts
+
+
+def should_process_message(message: Message, bot_username: str) -> bool:
+    is_business = bool(getattr(message, "business_connection_id", None))
+    chat_type = getattr(message.chat, "type", "private")
+    is_group = chat_type in ("group", "supergroup")
+
+    if REPLY_MODE == "private_only" and (is_group or is_business):
+        return False
+    if REPLY_MODE == "group_only" and not is_group:
+        return False
+    if REPLY_MODE == "business_only" and not is_business:
+        return False
+
+    if is_group and not GROUP_REPLY_ALL:
+        text = (message.text or message.caption or "").lower()
+        uname = bot_username.lower().lstrip("@")
+        mentioned = bool(uname and f"@{uname}" in text)
+        replied_to_bot = bool(
+            message.reply_to_message
+            and message.reply_to_message.from_user
+            and message.reply_to_message.from_user.is_bot
+        )
+        return mentioned or replied_to_bot
+
+    return True
+
+
+async def send_reply(
+    context: ContextTypes.DEFAULT_TYPE,
+    message: Message,
+    text: str,
+) -> Message:
+    biz_id = getattr(message, "business_connection_id", None)
+    thread_id = getattr(message, "message_thread_id", None)
+    kwargs: dict[str, Any] = {
+        "chat_id": message.chat_id,
+        "text": text,
+    }
+    if biz_id:
+        kwargs["business_connection_id"] = biz_id
+    else:
+        kwargs["reply_to_message_id"] = message.message_id
+    if thread_id:
+        kwargs["message_thread_id"] = thread_id
+    return await context.bot.send_message(**kwargs)
+
+
+async def edit_reply(
+    context: ContextTypes.DEFAULT_TYPE,
+    message: Message,
+    sent_msg: Message,
+    text: str,
+) -> None:
+    biz_id = getattr(message, "business_connection_id", None)
+    kwargs: dict[str, Any] = {
+        "chat_id": sent_msg.chat_id,
+        "message_id": sent_msg.message_id,
+        "text": text,
+    }
+    if biz_id:
+        kwargs["business_connection_id"] = biz_id
+    await context.bot.edit_message_text(**kwargs)
+
+
+async def stream_ai_answer(
+    chat_key: str,
+    user_text: str,
+    image_b64: str | None,
+    context: ContextTypes.DEFAULT_TYPE,
+    source_message: Message,
+) -> str:
+    """AI dan SSE streaming orqali javob oladi va Telegramda jonli yangilaydi."""
+    messages: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT}]
+    messages.extend(history.get(chat_key))
+
+    if image_b64:
+        messages.append(
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": user_text},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/jpeg;base64,{image_b64}"},
+                    },
+                ],
+            }
+        )
+    else:
+        messages.append({"role": "user", "content": user_text})
+
+    stream = await ai_client.chat.completions.create(
+        model=AI_MODEL,
+        messages=messages,
+        temperature=TEMPERATURE,
+        max_tokens=MAX_TOKENS,
+        stream=True,
+    )
+
+    accumulated = ""
+    sent_msg: Message | None = None
+    last_published = ""
+    last_edit_ts = 0.0
+
+    async for chunk in stream:
+        if not chunk.choices:
+            continue
+        delta = chunk.choices[0].delta.content or ""
+        if not delta:
+            continue
+        accumulated += delta
+
+        clean = accumulated.strip()
+        now = time.monotonic()
+        if sent_msg is None:
+            if len(clean) >= MIN_FIRST_STREAM_CHARS:
+                preview = clean[:TELEGRAM_MSG_LIMIT]
+                try:
+                    sent_msg = await send_reply(context, source_message, preview)
+                    last_published = preview
+                    last_edit_ts = now
+                except TelegramError:
+                    pass
+        elif (
+            now - last_edit_ts >= STREAM_EDIT_INTERVAL_SEC
+            and len(clean) <= TELEGRAM_MSG_LIMIT
+            and clean != last_published
+        ):
+            try:
+                await edit_reply(context, source_message, sent_msg, clean)
+                last_published = clean
+                last_edit_ts = now
+            except RetryAfter as retry_exc:
+                await asyncio.sleep(float(retry_exc.retry_after))
+            except TelegramError:
+                pass
+
+    final_text = (
+        accumulated.strip()
+        or "Kechirasiz, javob shakllantira olmadim. Savolni boshqacha yozib ko'ring."
+    )
+
+    if sent_msg is None:
+        for part in split_message(final_text):
+            await send_reply(context, source_message, part)
+    elif len(final_text) <= TELEGRAM_MSG_LIMIT:
+        if final_text != last_published:
+            try:
+                await edit_reply(context, source_message, sent_msg, final_text)
+            except TelegramError:
+                pass
+    else:
+        parts = split_message(final_text)
+        try:
+            await edit_reply(context, source_message, sent_msg, parts[0])
+        except TelegramError:
+            await send_reply(context, source_message, parts[0])
+        for extra in parts[1:]:
+            await send_reply(context, source_message, extra)
+
+    return final_text
+
+
+# --------------------------------------------------------------------------
+# Telegram Handlerlar
+# --------------------------------------------------------------------------
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.effective_message
+    if not msg:
+        return
+    await send_reply(
+        context,
+        msg,
+        "Salom! Men bulutli serverda 24/7 ishlaydigan AI assistentman.\n\n"
+        "• Matnli savol yozing yoki rasm yuboring — tezda javob beraman.\n"
+        "• Suhbat tarixini eslab qolaman.\n"
+        "• /reset — suhbat tarixini tozalash\n"
+        "• /help — yordam",
+    )
+
+
+async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.effective_message
+    if not msg:
+        return
+    await send_reply(
+        context,
+        msg,
+        "Buyruqlar va imkoniyatlar:\n"
+        "• Oddiy matn yuboring — jonli AI javob qaytaraman.\n"
+        "• Rasm yuboring (izoh bilan yoki izohsiz) — tahlil qilib beraman.\n"
+        "• /reset — yangi mavzu boshlash uchun xotirani tozalaydi.",
+    )
+
+
+async def cmd_reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.effective_message
+    if not msg:
+        return
+    history.clear(chat_key_for(msg))
+    await send_reply(context, msg, "Suhbat tarixi tozalandi. Yangi mavzudan boshlaymiz!")
+
+
+async def handle_text_or_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    if message is None:
+        return
+
+    # Botning o'z xabarlariga javob bermaymiz
+    if message.from_user and context.bot.id and message.from_user.id == context.bot.id:
+        return
+
+    if not should_process_message(message, context.bot.username or ""):
+        return
+
+    has_photo = bool(message.photo)
+    raw_text = (message.text or message.caption or "").strip()
+    if not raw_text and not has_photo:
+        return
+
+    user_prompt = raw_text or "Ushbu rasmni batafsil tahlil qilib tushuntirib ber."
+    c_key = chat_key_for(message)
+    lock = chat_locks[c_key]
+
+    if lock.locked():
+        await send_reply(context, message, "Oldingi javobni tayyorlayapman, bir oz kuting...")
+        return
+
+    async with lock:
+        try:
+            biz_id = getattr(message, "business_connection_id", None)
+            if biz_id:
+                await context.bot.send_chat_action(
+                    chat_id=message.chat_id,
+                    action=ChatAction.TYPING,
+                    business_connection_id=biz_id,
+                )
+            else:
+                await context.bot.send_chat_action(
+                    chat_id=message.chat_id,
+                    action=ChatAction.TYPING,
+                )
+
+            image_b64: str | None = None
+            history_note = user_prompt
+            if has_photo and message.photo:
+                largest_photo = message.photo[-1]
+                tg_file = await context.bot.get_file(largest_photo.file_id)
+                raw_bytes = bytes(await tg_file.download_as_bytearray())
+                image_b64 = base64.b64encode(raw_bytes).decode("ascii")
+                history_note = f"[Rasm yuborildi] {user_prompt}"
+
+            answer = await stream_ai_answer(
+                chat_key=c_key,
+                user_text=user_prompt,
+                image_b64=image_b64,
+                context=context,
+                source_message=message,
+            )
+
+            history.append(c_key, "user", history_note)
+            history.append(c_key, "assistant", answer)
+
+        except Exception as exc:
+            logger.exception("Xabarni qayta ishlashda xato: %s", exc)
+            try:
+                await send_reply(
+                    context,
+                    message,
+                    "Kechirasiz, AI bilan bog'lanishda vaqtinchalik xatolik yuz berdi. Birozdan so'ng qayta urinib ko'ring.",
+                )
+            except TelegramError:
+                pass
+
+
+async def handle_unsupported(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.effective_message
+    if not msg:
+        return
+    if msg.from_user and context.bot.id and msg.from_user.id == context.bot.id:
+        return
+    if not should_process_message(msg, context.bot.username or ""):
+        return
+    await send_reply(
+        context,
+        msg,
+        "Hozircha matn va rasmlarni tushunaman. Iltimos, savolingizni matn yoki rasm ko'rinishida yuboring.",
+    )
+
+
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    logger.error("Kutilmagan Telegram xatosi:", exc_info=context.error)
+
+
+# --------------------------------------------------------------------------
+# Telegram Application + HTTP Health/Webhook Server (24/7 Cloud Runner)
+# --------------------------------------------------------------------------
+def build_application() -> Application:
+    app = (
+        Application.builder()
+        .token(TELEGRAM_BOT_TOKEN)
+        .read_timeout(60)
+        .write_timeout(60)
+        .connect_timeout(30)
+        .build()
+    )
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("help", cmd_help))
+    app.add_handler(CommandHandler("reset", cmd_reset))
+    app.add_handler(
+        MessageHandler((filters.TEXT | filters.PHOTO) & ~filters.COMMAND, handle_text_or_photo)
+    )
+    app.add_handler(
+        MessageHandler(
+            (filters.VOICE | filters.Document.ALL | filters.VIDEO | filters.Sticker.ALL)
+            & ~filters.COMMAND,
+            handle_unsupported,
+        )
+    )
+    app.add_error_handler(on_error)
+    return app
+
+
+async def run_bot_session(stop_event: asyncio.Event) -> None:
+    ptb_app = build_application()
+    mode = "webhook" if WEBHOOK_URL else "polling"
+
+    async def handle_health(_request: web.Request) -> web.Response:
+        uptime_sec = int(time.monotonic() - START_TIME)
+        return web.json_response(
+            {
+                "status": "ok",
+                "mode": mode,
+                "model": AI_MODEL,
+                "uptime_sec": uptime_sec,
+            }
+        )
+
+    async def handle_webhook(request: web.Request) -> web.Response:
+        if WEBHOOK_SECRET:
+            header_secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+            if header_secret != WEBHOOK_SECRET:
+                return web.Response(status=403, text="Forbidden")
+        try:
+            data = await request.json()
+            update = Update.de_json(data, ptb_app.bot)
+            if update is not None:
+                await ptb_app.update_queue.put(update)
+            return web.Response(text="ok")
+        except Exception as exc:
+            logger.exception("Webhook payload xatosi: %s", exc)
+            return web.Response(status=400, text="Bad Request")
+
+    web_app = web.Application()
+    web_app.router.add_get("/", handle_health)
+    web_app.router.add_get("/health", handle_health)
+    if WEBHOOK_URL:
+        web_app.router.add_post(WEBHOOK_PATH, handle_webhook)
+
+    runner = web.AppRunner(web_app)
+    await runner.setup()
+    site = web.TCPSite(runner, HOST, PORT)
+    await site.start()
+    logger.info("HTTP server ishga tushdi: http://%s:%s/health (rejim=%s)", HOST, PORT, mode)
+
+    await ptb_app.initialize()
+    await ptb_app.start()
+
+    try:
+        if WEBHOOK_URL:
+            full_webhook = f"{WEBHOOK_URL}{WEBHOOK_PATH}"
+            await ptb_app.bot.set_webhook(
+                url=full_webhook,
+                allowed_updates=Update.ALL_TYPES,
+                secret_token=WEBHOOK_SECRET or None,
+                drop_pending_updates=False,
+            )
+            logger.info("Telegram Webhook ulandi: %s", full_webhook)
+        else:
+            await ptb_app.bot.delete_webhook(drop_pending_updates=False)
+            assert ptb_app.updater is not None
+            await ptb_app.updater.start_polling(
+                allowed_updates=Update.ALL_TYPES,
+                drop_pending_updates=False,
+                poll_interval=0.5,
+                timeout=30,
+            )
+            logger.info("24/7 Long-Polling faol | model=%s", AI_MODEL)
+
+        await stop_event.wait()
+    finally:
+        logger.info("Bot sessiyasi to'xtatilmoqda...")
+        if ptb_app.updater and ptb_app.updater.running:
+            await ptb_app.updater.stop()
+        await ptb_app.stop()
+        await ptb_app.shutdown()
+        await runner.cleanup()
+
+
+async def run_forever() -> None:
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except NotImplementedError:
+            pass
+
+    backoff = 3
+    while not stop_event.is_set():
+        try:
+            await run_bot_session(stop_event)
+            backoff = 3
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            logger.exception("24/7 bot sessiyasi uzildi (%s). %s soniyada qayta ulanadi...", exc, backoff)
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=backoff)
+            except asyncio.TimeoutError:
+                pass
+            backoff = min(backoff * 2, 30)
+
+
+def main() -> None:
+    if not TELEGRAM_BOT_TOKEN:
+        sys.exit("XATO: TELEGRAM_BOT_TOKEN topilmadi. Environment yoki .env faylga kiriting.")
+    if not AI_API_KEY:
+        sys.exit("XATO: AI_API_KEY topilmadi. Environment yoki .env faylga kiriting.")
+
+    logger.info("24/7 Cloud Bot ishga tushmoqda | model=%s | base_url=%s", AI_MODEL, AI_BASE_URL)
+    asyncio.run(run_forever())
+
+
+if __name__ == "__main__":
+    main()

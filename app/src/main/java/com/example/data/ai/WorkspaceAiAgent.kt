@@ -25,6 +25,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -64,6 +65,7 @@ class WorkspaceAiAgent {
     companion object {
         private const val TAG = "WorkspaceAiAgent"
         private const val PRIMARY_MODEL = "gemini-4-hydrogen"
+        private const val FLASH_MODEL = "gemini-3.8-flash"
         private const val FALLBACK_MODEL = "gemini-3.5-flash-lite"
         private const val PRIMARY_TIMEOUT_MS = 25_000L
         private const val FALLBACK_TIMEOUT_MS = 35_000L
@@ -676,7 +678,7 @@ class WorkspaceAiAgent {
         chatHistory: List<Pair<String, String>>,
         botPersonaPrompt: String,
         languageCode: String = "uz",
-    ): Flow<String> = flow {
+    ): Flow<String> = channelFlow {
         val sysPrompt = buildString {
             appendLine("You are a fast, smart, polite AI assistant replying inside Telegram.")
             if (isGroupChat) {
@@ -698,9 +700,9 @@ class WorkspaceAiAgent {
             )
         }
 
-        // Flash-Lite + MINIMAL thinking gives sub-second TTFT for fast Telegram chats; falls back to Flagship if overloaded.
+        // Flash-Lite + MINIMAL thinking gives sub-second TTFT and higher free quota; fails over to 3.8 Flash if transient error.
         val fastPrimary = createTelegramModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL, sysPrompt)
-        val qualityFallback = createTelegramModel(PRIMARY_MODEL, ThinkingLevel.LOW, sysPrompt)
+        val flashFallback = createTelegramModel(FLASH_MODEL, ThinkingLevel.LOW, sysPrompt)
 
         val historyContents = chatHistory.takeLast(20).map { (role, text) ->
             content(if (role == "model") "model" else "user") {
@@ -713,14 +715,14 @@ class WorkspaceAiAgent {
 
         val finalReply = collectStreamWithFastFailover(
             primary = fastPrimary,
-            fallback = qualityFallback,
+            fallback = flashFallback,
             historyContents = historyContents,
             promptContent = promptContent,
             firstTokenTimeoutMs = 5_000L,
-            onAccumulatedText = { partial -> emit(partial) },
+            onAccumulatedText = { partial -> send(partial) },
         )
         if (finalReply.isBlank()) {
-            emit("Kechirasiz, javob shakllantira olmadim. Savolni boshqacha yozib ko'ring.")
+            send("Kechirasiz, javob shakllantira olmadim. Savolni boshqacha yozib ko'ring.")
         }
     }
 
@@ -734,9 +736,9 @@ class WorkspaceAiAgent {
         chatHistory: List<Pair<String, String>>,
         botPersonaPrompt: String,
         languageCode: String = "uz",
-    ): Flow<String> = flow {
+    ): Flow<String> = channelFlow {
         val sysPrompt = buildString {
-            appendLine("You are Gemini-level multimodal AI assistant analyzing images sent in Telegram.")
+            appendLine("You are a smart multimodal AI assistant analyzing images sent in Telegram.")
             if (isGroupChat) {
                 appendLine("Context: Telegram group '$chatTitle', user '$senderName'.")
             } else {
@@ -755,8 +757,8 @@ class WorkspaceAiAgent {
             )
         }
 
-        val primary = createTelegramModel(PRIMARY_MODEL, ThinkingLevel.LOW, sysPrompt)
-        val fallback = createTelegramModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL, sysPrompt)
+        val fastVisionPrimary = createTelegramModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL, sysPrompt)
+        val flashVisionFallback = createTelegramModel(FLASH_MODEL, ThinkingLevel.LOW, sysPrompt)
 
         val userTask = captionPrompt.trim().ifBlank {
             "Ushbu rasmni diqqat bilan tahlil qilib ber: rasmda nima bor, agar matn, savol yoki masala bo'lsa uni o'qib, aniq tushuntirib ber."
@@ -778,15 +780,15 @@ class WorkspaceAiAgent {
         }
 
         val finalReply = collectStreamWithFastFailover(
-            primary = primary,
-            fallback = fallback,
+            primary = fastVisionPrimary,
+            fallback = flashVisionFallback,
             historyContents = historyContents,
             promptContent = promptContent,
-            firstTokenTimeoutMs = 10_000L,
-            onAccumulatedText = { partial -> emit(partial) },
+            firstTokenTimeoutMs = 8_000L,
+            onAccumulatedText = { partial -> send(partial) },
         )
         if (finalReply.isBlank()) {
-            emit("Rasmni ko'rdim, lekin tahlil matnini tuza olmadim.")
+            send("Rasmni ko'rdim, lekin tahlil matnini tuza olmadim.")
         }
     }
 

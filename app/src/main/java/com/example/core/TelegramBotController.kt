@@ -6,6 +6,7 @@ import android.os.PowerManager
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.example.BuildConfig
+import com.example.data.ai.OpenAiCompatibleClient
 import com.example.data.ai.WorkspaceAiAgent
 import com.example.data.repository.TelegramBotApiClient
 import com.example.data.repository.TelegramBotAuthException
@@ -18,6 +19,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -25,12 +27,16 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 
 data class TelegramBotConfig(
     val botToken: String = "",
@@ -41,6 +47,11 @@ data class TelegramBotConfig(
     val botUsername: String = "",
     val canReadAllGroupMessages: Boolean = false,
     val canConnectToBusiness: Boolean = false,
+    val aiProvider: String = "gemini", // "gemini", "openai", "groq", "openrouter"
+    val aiApiKey: String = "",
+    val aiBaseUrl: String = "https://api.openai.com/v1",
+    val aiModel: String = "gpt-4o-mini",
+    val cloudServerUrl: String = "",
 )
 
 data class TelegramChatLogItem(
@@ -106,6 +117,11 @@ object TelegramBotController {
     private const val KEY_BOT_USERNAME = "bot_username"
     private const val KEY_CAN_READ_GROUPS = "can_read_groups"
     private const val KEY_CAN_BUSINESS = "can_business"
+    private const val KEY_AI_PROVIDER = "ai_provider"
+    private const val KEY_AI_API_KEY = "ai_api_key"
+    private const val KEY_AI_BASE_URL = "ai_base_url"
+    private const val KEY_AI_MODEL = "ai_model"
+    private const val KEY_CLOUD_SERVER_URL = "cloud_server_url"
     private const val KEY_REPLIED_COUNT = "replied_count"
     private const val KEY_LOGS_JSON = "chat_logs_json"
 
@@ -116,6 +132,11 @@ object TelegramBotController {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val api = TelegramBotApiClient()
     private val aiAgent = WorkspaceAiAgent()
+    private val openAiClient = OpenAiCompatibleClient()
+    private val healthClient = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .build()
     private val chatMutexes = ConcurrentHashMap<String, Mutex>()
     private val logWriteLock = Any()
 
@@ -142,6 +163,16 @@ object TelegramBotController {
         if (token.length < 25 || !token.contains(":")) return false
         if (token.startsWith("REPLACE") || token.startsWith("123456789:")) return false
         return token.substringBefore(":").all { it.isDigit() }
+    }
+
+    private fun isUsableAiKey(raw: String?): Boolean {
+        val key = raw?.trim().orEmpty()
+        return key.length >= 10 && !key.startsWith("REPLACE") && !key.startsWith("sk-xxx")
+    }
+
+    private fun normalizeProvider(raw: String?): String = when (raw) {
+        "openai", "groq", "openrouter", "gemini" -> raw
+        else -> "gemini"
     }
 
     private fun normalizeReplyMode(raw: String?): String = when (raw) {
@@ -178,6 +209,10 @@ object TelegramBotController {
             prefs.edit().putString(KEY_TOKEN, secretToken).apply()
         }
 
+        val storedAiKey = prefs.getString(KEY_AI_API_KEY, "")?.trim().orEmpty()
+        val secretAiKey = BuildConfig.AI_API_KEY.trim().takeIf { isUsableAiKey(it) }.orEmpty()
+        val effectiveAiKey = storedAiKey.ifBlank { secretAiKey }
+
         val loaded = TelegramBotConfig(
             botToken = effectiveToken,
             personaPrompt = prefs.getString(KEY_PERSONA, defaultPersona) ?: defaultPersona,
@@ -187,6 +222,13 @@ object TelegramBotController {
             botUsername = prefs.getString(KEY_BOT_USERNAME, "") ?: "",
             canReadAllGroupMessages = prefs.getBoolean(KEY_CAN_READ_GROUPS, false),
             canConnectToBusiness = prefs.getBoolean(KEY_CAN_BUSINESS, false),
+            aiProvider = normalizeProvider(prefs.getString(KEY_AI_PROVIDER, "gemini")),
+            aiApiKey = effectiveAiKey,
+            aiBaseUrl = prefs.getString(KEY_AI_BASE_URL, "https://api.openai.com/v1")
+                ?.ifBlank { "https://api.openai.com/v1" } ?: "https://api.openai.com/v1",
+            aiModel = prefs.getString(KEY_AI_MODEL, "gpt-4o-mini")
+                ?.ifBlank { "gpt-4o-mini" } ?: "gpt-4o-mini",
+            cloudServerUrl = prefs.getString(KEY_CLOUD_SERVER_URL, "")?.trim().orEmpty(),
         )
         val restoredLogs = loadLogsFromPrefs(prefs)
         val restoredCount = prefs.getInt(
@@ -210,7 +252,6 @@ object TelegramBotController {
         val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val hasValidToken = isUsableToken(_uiState.value.config.botToken)
         if (!hasValidToken) return false
-        // Auto-start if user enabled it OR if a valid token was provisioned via BuildConfig and user never turned it off
         return if (prefs.contains(KEY_BOT_ENABLED)) {
             prefs.getBoolean(KEY_BOT_ENABLED, false)
         } else {
@@ -231,6 +272,11 @@ object TelegramBotController {
         personaPrompt: String? = null,
         replyMode: String? = null,
         autoReplyEnabled: Boolean? = null,
+        aiProvider: String? = null,
+        aiApiKey: String? = null,
+        aiBaseUrl: String? = null,
+        aiModel: String? = null,
+        cloudServerUrl: String? = null,
     ) {
         init(context)
         val appCtx = context.applicationContext
@@ -242,6 +288,11 @@ object TelegramBotController {
                 personaPrompt = personaPrompt ?: cur.personaPrompt,
                 replyMode = replyMode?.let { normalizeReplyMode(it) } ?: cur.replyMode,
                 autoReplyEnabled = autoReplyEnabled ?: cur.autoReplyEnabled,
+                aiProvider = aiProvider?.let { normalizeProvider(it) } ?: cur.aiProvider,
+                aiApiKey = aiApiKey?.trim() ?: cur.aiApiKey,
+                aiBaseUrl = aiBaseUrl?.trim() ?: cur.aiBaseUrl,
+                aiModel = aiModel?.trim() ?: cur.aiModel,
+                cloudServerUrl = cloudServerUrl?.trim() ?: cur.cloudServerUrl,
             )
             state.copy(config = updatedCfg, lastError = null)
         }
@@ -258,7 +309,71 @@ object TelegramBotController {
             .putString(KEY_BOT_USERNAME, cfg.botUsername)
             .putBoolean(KEY_CAN_READ_GROUPS, cfg.canReadAllGroupMessages)
             .putBoolean(KEY_CAN_BUSINESS, cfg.canConnectToBusiness)
+            .putString(KEY_AI_PROVIDER, cfg.aiProvider)
+            .putString(KEY_AI_API_KEY, cfg.aiApiKey)
+            .putString(KEY_AI_BASE_URL, cfg.aiBaseUrl)
+            .putString(KEY_AI_MODEL, cfg.aiModel)
+            .putString(KEY_CLOUD_SERVER_URL, cfg.cloudServerUrl)
             .apply()
+    }
+
+    fun buildCloudEnvTemplate(): String {
+        val cfg = _uiState.value.config
+        val (baseUrl, model) = when (cfg.aiProvider) {
+            "openai", "groq", "openrouter" -> cfg.aiBaseUrl to cfg.aiModel
+            else -> "https://generativelanguage.googleapis.com/v1beta/openai/" to "gemini-2.5-flash-lite"
+        }
+        val safeUrl = cfg.cloudServerUrl.trim().trimEnd('/')
+        val cleanPersona = cfg.personaPrompt.replace("\n", " ").trim()
+        return buildString {
+            appendLine("TELEGRAM_BOT_TOKEN=REPLACE_WITH_YOUR_BOT_TOKEN")
+            appendLine("AI_API_KEY=REPLACE_WITH_YOUR_AI_API_KEY")
+            appendLine("AI_BASE_URL=$baseUrl")
+            appendLine("AI_MODEL=$model")
+            appendLine("REPLY_MODE=${cfg.replyMode}")
+            appendLine("GROUP_REPLY_ALL=true")
+            if (safeUrl.startsWith("http")) {
+                appendLine("WEBHOOK_URL=$safeUrl")
+            } else {
+                appendLine("WEBHOOK_URL=")
+            }
+            appendLine("SYSTEM_PROMPT=$cleanPersona")
+        }
+    }
+
+    fun checkCloudServerHealth(
+        context: Context,
+        rawUrl: String,
+        onResult: (Result<String>) -> Unit,
+    ) {
+        init(context)
+        val trimmed = rawUrl.trim().trimEnd('/')
+        if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) {
+            onResult(Result.failure(IllegalArgumentException("To'liq HTTPS manzil kiriting (masalan: https://my-bot.onrender.com)")))
+            return
+        }
+        val healthUrl = if (trimmed.endsWith("/health")) trimmed else "$trimmed/health"
+        scope.launch {
+            val result = runCatching {
+                withContext(Dispatchers.IO) {
+                    val req = Request.Builder().url(healthUrl).get().build()
+                    healthClient.newCall(req).execute().use { resp ->
+                        val body = resp.body?.string().orEmpty()
+                        if (!resp.isSuccessful) {
+                            error("Server javobi: HTTP ${resp.code}")
+                        }
+                        val json = runCatching { JSONObject(body) }.getOrNull()
+                        val mode = json?.optString("mode").orEmpty().ifBlank { "online" }
+                        val model = json?.optString("model").orEmpty()
+                        val uptime = json?.optLong("uptime_sec", -1L) ?: -1L
+                        val uptimePart = if (uptime >= 0L) " • Uptime: ${uptime}s" else ""
+                        val modelPart = if (model.isNotBlank()) " • Model: $model" else ""
+                        "Bulutli server 24/7 faol ($mode$modelPart$uptimePart)"
+                    }
+                }
+            }
+            onResult(result)
+        }
     }
 
     fun verifyConnection(context: Context, onResult: (Result<String>) -> Unit = {}) {
@@ -322,9 +437,15 @@ object TelegramBotController {
     fun startBot(context: Context): Result<Unit> {
         init(context)
         val appCtx = context.applicationContext
-        val token = _uiState.value.config.botToken.trim()
+        val cfg = _uiState.value.config
+        val token = cfg.botToken.trim()
         if (token.isBlank() || !token.contains(":")) {
             val msg = "Botni yoqish uchun avval @BotFather tokenini kiriting."
+            _uiState.update { it.copy(lastError = msg) }
+            return Result.failure(IllegalArgumentException(msg))
+        }
+        if (cfg.aiProvider != "gemini" && !isUsableAiKey(cfg.aiApiKey)) {
+            val msg = "Tanlangan AI (${cfg.aiProvider.uppercase()}) uchun API kalit kiriting yoki 'Gemini Flash-Lite' ni tanlang."
             _uiState.update { it.copy(lastError = msg) }
             return Result.failure(IllegalArgumentException(msg))
         }
@@ -354,6 +475,7 @@ object TelegramBotController {
             .putBoolean(KEY_BOT_ENABLED, false)
             .commit()
 
+        TelegramBotForegroundService.cancelWatchdog(appCtx)
         detachServicePollingOnly()
 
         val stopIntent = Intent(appCtx, TelegramBotForegroundService::class.java).apply {
@@ -481,7 +603,6 @@ object TelegramBotController {
                             }
                         }
 
-                        // Dispatch each chat update asynchronously with per-chat Mutex (matching bot.py chat_locks)
                         for (item in batch.messages) {
                             if (!isActive) break
                             val isBusiness = item.businessConnectionId != null
@@ -562,6 +683,59 @@ object TelegramBotController {
                 activePollingToken = null
                 fatalStopCallback?.invoke()
             }
+        }
+    }
+
+    private fun buildReplyFlow(
+        cfg: TelegramBotConfig,
+        item: TelegramUpdateItem,
+        snapshotHistory: List<Pair<String, String>>,
+        imgBytes: ByteArray?,
+    ): Flow<String> {
+        if (cfg.aiProvider != "gemini" && isUsableAiKey(cfg.aiApiKey)) {
+            val sysPrompt = buildString {
+                if (cfg.personaPrompt.isNotBlank()) appendLine(cfg.personaPrompt.trim())
+                if (item.isGroupChat) {
+                    appendLine("Telegram guruhi: '${item.chatTitle}'. Foydalanuvchi: '${item.senderName}'.")
+                } else {
+                    appendLine("Foydalanuvchi: '${item.senderName}'.")
+                }
+                appendLine("Foydalanuvchi qaysi tilda yozsa, o'sha tilda aniq, tez va chiroyli javob bering.")
+            }
+            return openAiClient.streamChatCompletion(
+                apiKey = cfg.aiApiKey,
+                baseUrl = cfg.aiBaseUrl,
+                model = cfg.aiModel,
+                systemPrompt = sysPrompt,
+                chatHistory = snapshotHistory,
+                userText = item.text,
+                imageBytes = imgBytes,
+                imageMimeType = item.photoMimeType,
+            )
+        }
+
+        return if (imgBytes != null) {
+            aiAgent.streamTelegramImageReply(
+                senderName = item.senderName,
+                chatTitle = item.chatTitle,
+                isGroupChat = item.isGroupChat,
+                imageBytes = imgBytes,
+                imageMimeType = item.photoMimeType ?: "image/jpeg",
+                captionPrompt = item.text,
+                chatHistory = snapshotHistory,
+                botPersonaPrompt = cfg.personaPrompt,
+                languageCode = "uz",
+            )
+        } else {
+            aiAgent.streamTelegramReply(
+                senderName = item.senderName,
+                chatTitle = item.chatTitle,
+                isGroupChat = item.isGroupChat,
+                incomingText = item.text,
+                chatHistory = snapshotHistory,
+                botPersonaPrompt = cfg.personaPrompt,
+                languageCode = "uz",
+            )
         }
     }
 
@@ -705,7 +879,6 @@ object TelegramBotController {
             return
         }
 
-        // Acquire short CPU wake lock so replies finish fast even when screen is off
         val pm = appCtx.getSystemService(Context.POWER_SERVICE) as? PowerManager
         val wakeLock = runCatching {
             pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "$TAG:ReplyWakeLock")?.apply {
@@ -723,31 +896,13 @@ object TelegramBotController {
             }
 
             val snapshotHistory = store.getHistory(chatKey)
-
-            val replyFlow = if (item.photoFileId != null) {
-                val imgBytes = api.downloadTelegramFile(token, item.photoFileId)
-                aiAgent.streamTelegramImageReply(
-                    senderName = item.senderName,
-                    chatTitle = item.chatTitle,
-                    isGroupChat = item.isGroupChat,
-                    imageBytes = imgBytes,
-                    imageMimeType = item.photoMimeType ?: "image/jpeg",
-                    captionPrompt = item.text,
-                    chatHistory = snapshotHistory,
-                    botPersonaPrompt = cfg.personaPrompt,
-                    languageCode = "uz",
-                )
+            val imgBytes = if (item.photoFileId != null) {
+                api.downloadTelegramFile(token, item.photoFileId)
             } else {
-                aiAgent.streamTelegramReply(
-                    senderName = item.senderName,
-                    chatTitle = item.chatTitle,
-                    isGroupChat = item.isGroupChat,
-                    incomingText = item.text,
-                    chatHistory = snapshotHistory,
-                    botPersonaPrompt = cfg.personaPrompt,
-                    languageCode = "uz",
-                )
+                null
             }
+
+            val replyFlow = buildReplyFlow(cfg, item, snapshotHistory, imgBytes)
 
             var sentMessageId: Long? = null
             var lastPublishedText = ""
@@ -787,7 +942,7 @@ object TelegramBotController {
                             api.editMessageText(
                                 botToken = token,
                                 chatId = item.chatId,
-                                messageId = sentMessageId!!,
+                                messageId = sentMessageId,
                                 text = clean,
                                 businessConnectionId = item.businessConnectionId,
                             )
@@ -854,7 +1009,6 @@ object TelegramBotController {
                 }
             }
 
-            // Persist conversation turn atomically on disk after successful reply
             store.appendTurn(chatKey, displayUserText, finalReply)
 
             recordInteraction(

@@ -39,6 +39,8 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.CloudQueue
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Folder
@@ -118,7 +120,22 @@ fun TelegramBotScreen(
     var personaDraft by rememberSaveable(uiState.config.personaPrompt) {
         mutableStateOf(uiState.config.personaPrompt)
     }
+    var aiApiKeyDraft by rememberSaveable(uiState.config.aiApiKey) {
+        mutableStateOf(uiState.config.aiApiKey)
+    }
+    var aiBaseUrlDraft by rememberSaveable(uiState.config.aiBaseUrl) {
+        mutableStateOf(uiState.config.aiBaseUrl)
+    }
+    var aiModelDraft by rememberSaveable(uiState.config.aiModel) {
+        mutableStateOf(uiState.config.aiModel)
+    }
+    var cloudUrlDraft by rememberSaveable(uiState.config.cloudServerUrl) {
+        mutableStateOf(uiState.config.cloudServerUrl)
+    }
+    var cloudCheckStatus by rememberSaveable { mutableStateOf<String?>(null) }
+    var isCheckingCloud by rememberSaveable { mutableStateOf(false) }
     var showToken by rememberSaveable { mutableStateOf(false) }
+    var showAiKey by rememberSaveable { mutableStateOf(false) }
 
     // Dedicated section menu inside TG Bot: 0 = Boshqaruv, 1 = Xabarlar (Jildlar)
     var activeSectionTab by rememberSaveable { mutableIntStateOf(0) }
@@ -136,6 +153,10 @@ fun TelegramBotScreen(
             context = context,
             botToken = tokenDraft,
             personaPrompt = personaDraft,
+            aiApiKey = aiApiKeyDraft,
+            aiBaseUrl = aiBaseUrlDraft,
+            aiModel = aiModelDraft,
+            cloudServerUrl = cloudUrlDraft,
         )
         val result = TelegramBotController.startBot(context)
         result.onSuccess {
@@ -284,8 +305,76 @@ fun TelegramBotScreen(
                             context = context,
                             botToken = tokenDraft,
                             personaPrompt = personaDraft,
+                            aiApiKey = aiApiKeyDraft,
+                            aiBaseUrl = aiBaseUrlDraft,
+                            aiModel = aiModelDraft,
+                            cloudServerUrl = cloudUrlDraft,
                         )
                         onShowMessage("Bot sozlamalari saqlandi.")
+                    },
+                    aiApiKeyDraft = aiApiKeyDraft,
+                    onAiApiKeyChange = { aiApiKeyDraft = it },
+                    showAiKey = showAiKey,
+                    onToggleShowAiKey = { showAiKey = !showAiKey },
+                    aiBaseUrlDraft = aiBaseUrlDraft,
+                    onAiBaseUrlChange = { aiBaseUrlDraft = it },
+                    aiModelDraft = aiModelDraft,
+                    onAiModelChange = { aiModelDraft = it },
+                    onSelectAiProvider = { provider ->
+                        val (defaultUrl, defaultModel) = when (provider) {
+                            "openai" -> "https://api.openai.com/v1" to "gpt-4o-mini"
+                            "groq" -> "https://api.groq.com/openai/v1" to "llama-3.3-70b-versatile"
+                            "openrouter" -> "https://openrouter.ai/api/v1" to "openai/gpt-4o-mini"
+                            else -> aiBaseUrlDraft to aiModelDraft
+                        }
+                        if (provider != "gemini") {
+                            aiBaseUrlDraft = defaultUrl
+                            aiModelDraft = defaultModel
+                        }
+                        TelegramBotController.updateSettings(
+                            context = context,
+                            aiProvider = provider,
+                            aiBaseUrl = defaultUrl,
+                            aiModel = defaultModel,
+                        )
+                    },
+                    cloudUrlDraft = cloudUrlDraft,
+                    onCloudUrlChange = {
+                        cloudUrlDraft = it
+                        cloudCheckStatus = null
+                    },
+                    cloudCheckStatus = cloudCheckStatus,
+                    isCheckingCloud = isCheckingCloud,
+                    onCheckCloudHealth = {
+                        TelegramBotController.updateSettings(
+                            context = context,
+                            cloudServerUrl = cloudUrlDraft,
+                        )
+                        isCheckingCloud = true
+                        TelegramBotController.checkCloudServerHealth(context, cloudUrlDraft) { res ->
+                            isCheckingCloud = false
+                            res.onSuccess { msg ->
+                                cloudCheckStatus = msg
+                                onShowMessage(msg)
+                            }.onFailure { err ->
+                                val errMsg = err.message ?: "Bulutli serverga ulanib bo'lmadi."
+                                cloudCheckStatus = errMsg
+                                onShowMessage(errMsg)
+                            }
+                        }
+                    },
+                    onCopyCloudEnv = {
+                        TelegramBotController.updateSettings(
+                            context = context,
+                            personaPrompt = personaDraft,
+                            aiBaseUrl = aiBaseUrlDraft,
+                            aiModel = aiModelDraft,
+                            cloudServerUrl = cloudUrlDraft,
+                        )
+                        val envText = TelegramBotController.buildCloudEnvTemplate()
+                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                        clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("cloud_bot_env", envText))
+                        onShowMessage("Server uchun .env sozlamalari nusxalandi (token va kalitlarni serverda kiriting).")
                     },
                     onOpenMessagesTab = { activeSectionTab = 1 },
                     showBatteryOptimizationHint = remember(context, uiState.isRunning) {
@@ -410,6 +499,21 @@ private fun ControlSectionContent(
     onToggleAutoReply: (Boolean) -> Unit,
     onSelectReplyMode: (String) -> Unit,
     onSaveSettings: () -> Unit,
+    aiApiKeyDraft: String,
+    onAiApiKeyChange: (String) -> Unit,
+    showAiKey: Boolean,
+    onToggleShowAiKey: () -> Unit,
+    aiBaseUrlDraft: String,
+    onAiBaseUrlChange: (String) -> Unit,
+    aiModelDraft: String,
+    onAiModelChange: (String) -> Unit,
+    onSelectAiProvider: (String) -> Unit,
+    cloudUrlDraft: String,
+    onCloudUrlChange: (String) -> Unit,
+    cloudCheckStatus: String?,
+    isCheckingCloud: Boolean,
+    onCheckCloudHealth: () -> Unit,
+    onCopyCloudEnv: () -> Unit,
     onOpenMessagesTab: () -> Unit,
     showBatteryOptimizationHint: Boolean,
     onOpenBatterySettings: () -> Unit,
@@ -711,6 +815,101 @@ private fun ControlSectionContent(
                     }
 
                     Text(
+                        text = "AI Modeli / Xizmati:",
+                        style = MaterialTheme.typography.labelLarge,
+                    )
+
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        val providers = listOf(
+                            "gemini" to "Gemini Flash-Lite (Tez)",
+                            "openai" to "ChatGPT (OpenAI)",
+                            "groq" to "Groq (Eng tez)",
+                            "openrouter" to "OpenRouter",
+                        )
+                        providers.forEach { (key, label) ->
+                            FilterChip(
+                                selected = uiState.config.aiProvider == key,
+                                onClick = { onSelectAiProvider(key) },
+                                label = { Text(label) },
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("telegram_ai_provider_$key"),
+                            )
+                        }
+                    }
+
+                    AnimatedVisibility(visible = uiState.config.aiProvider != "gemini") {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            OutlinedTextField(
+                                value = aiApiKeyDraft,
+                                onValueChange = onAiApiKeyChange,
+                                label = {
+                                    Text(
+                                        when (uiState.config.aiProvider) {
+                                            "openai" -> "OpenAI API Key (sk-...)"
+                                            "groq" -> "Groq API Key (gsk_...)"
+                                            else -> "OpenRouter API Key (sk-or-...)"
+                                        }
+                                    )
+                                },
+                                singleLine = true,
+                                visualTransformation = if (showAiKey) {
+                                    VisualTransformation.None
+                                } else {
+                                    PasswordVisualTransformation()
+                                },
+                                trailingIcon = {
+                                    IconButton(
+                                        onClick = onToggleShowAiKey,
+                                        modifier = Modifier.minimumInteractiveComponentSize(),
+                                    ) {
+                                        Icon(
+                                            imageVector = if (showAiKey) {
+                                                Icons.Filled.VisibilityOff
+                                            } else {
+                                                Icons.Filled.Visibility
+                                            },
+                                            contentDescription = if (showAiKey) {
+                                                "Kalitni yashirish"
+                                            } else {
+                                                "Kalitni ko'rsatish"
+                                            },
+                                        )
+                                    }
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("telegram_ai_api_key_input"),
+                            )
+
+                            OutlinedTextField(
+                                value = aiModelDraft,
+                                onValueChange = onAiModelChange,
+                                label = { Text("Model nomi") },
+                                placeholder = { Text("gpt-4o-mini") },
+                                singleLine = true,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("telegram_ai_model_input"),
+                            )
+
+                            OutlinedTextField(
+                                value = aiBaseUrlDraft,
+                                onValueChange = onAiBaseUrlChange,
+                                label = { Text("API Base URL") },
+                                placeholder = { Text("https://api.openai.com/v1") },
+                                singleLine = true,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("telegram_ai_base_url_input"),
+                            )
+                        }
+                    }
+
+                    Text(
                         text = "Qaysi chatlarga javob berilsin:",
                         style = MaterialTheme.typography.labelLarge,
                     )
@@ -762,6 +961,116 @@ private fun ControlSectionContent(
                         )
                         Spacer(Modifier.width(8.dp))
                         Text("Sozlamalarni saqlash")
+                    }
+                }
+            }
+        }
+
+        item {
+            Card(
+                shape = MaterialTheme.shapes.large,
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainer,
+                ),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.CloudQueue,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                        Text(
+                            text = "24/7 Bulutli Server (Cloud Bot)",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+
+                    Text(
+                        text = "Telefon o'chganda ham bot 24/7 ishlashi uchun loyihadagi cloud_bot/bot.py kodini Render, Cloud Run, Railway yoki VPS serverga joylang. Server yoniq paytida ilovadagi lokal botni to'xtatib qo'ying (aks holda 409 Conflict chiqadi).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+
+                    OutlinedTextField(
+                        value = cloudUrlDraft,
+                        onValueChange = onCloudUrlChange,
+                        label = { Text("Bulutli server manzili (URL)") },
+                        placeholder = { Text("https://my-bot.onrender.com") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("telegram_cloud_url_input"),
+                    )
+
+                    if (!cloudCheckStatus.isNullOrBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+                        ) {
+                            Text(
+                                text = cloudCheckStatus,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        FilledTonalButton(
+                            onClick = onCheckCloudHealth,
+                            enabled = !isCheckingCloud,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("telegram_cloud_health_button"),
+                        ) {
+                            if (isCheckingCloud) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Filled.CheckCircle,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                            Spacer(Modifier.width(6.dp))
+                            Text("Server holati")
+                        }
+
+                        OutlinedButton(
+                            onClick = onCopyCloudEnv,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("telegram_cloud_copy_env_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.ContentCopy,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(".env nusxalash")
+                        }
                     }
                 }
             }
