@@ -9,6 +9,7 @@ import com.example.model.GmailMessageItem
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.Content
 import com.google.firebase.ai.type.QuotaExceededException
 import com.google.firebase.ai.type.RequestTimeoutException
 import com.google.firebase.ai.type.Schema
@@ -19,10 +20,14 @@ import com.google.firebase.ai.type.generationConfig
 import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
@@ -589,89 +594,134 @@ class WorkspaceAiAgent {
         )
     }
 
-    suspend fun generateTelegramReply(
+    private fun createTelegramModel(
+        modelName: String,
+        level: ThinkingLevel,
+        systemPrompt: String,
+    ): GenerativeModel = Firebase.ai.generativeModel(
+        modelName = modelName,
+        generationConfig = generationConfig {
+            thinkingConfig = thinkingConfig {
+                thinkingLevel = level
+            }
+        },
+        systemInstruction = content { text(systemPrompt) },
+    )
+
+    private suspend fun collectStreamWithFastFailover(
+        primary: GenerativeModel,
+        fallback: GenerativeModel,
+        historyContents: List<Content>,
+        promptContent: Content,
+        firstTokenTimeoutMs: Long = 8_000L,
+        onAccumulatedText: suspend (String) -> Unit,
+    ): String {
+        val sb = StringBuilder()
+        var emittedAny = false
+        try {
+            coroutineScope {
+                val streamJob = launch {
+                    val chat = primary.startChat(history = historyContents)
+                    chat.sendMessageStream(promptContent).collect { chunk ->
+                        val delta = chunk.text
+                        if (!delta.isNullOrEmpty()) {
+                            emittedAny = true
+                            sb.append(delta)
+                            onAccumulatedText(sb.toString())
+                        }
+                    }
+                }
+                val watchdogJob = launch {
+                    delay(firstTokenTimeoutMs)
+                    if (!emittedAny && streamJob.isActive) {
+                        streamJob.cancel(CancellationException("TTFT_TIMEOUT"))
+                    }
+                }
+                streamJob.join()
+                watchdogJob.cancel()
+            }
+            if (sb.isNotBlank()) {
+                return sb.toString().trim()
+            }
+        } catch (e: CancellationException) {
+            if (!currentCoroutineContext().isActive) throw e
+            Log.w(TAG, "Primary Telegram stream cancelled cleanly; switching to fast fallback")
+        } catch (e: Exception) {
+            if (!isTransientAiFailure(e)) throw e
+            Log.w(TAG, "Primary Telegram stream transient error (${e.message}); switching to fallback")
+        }
+
+        currentCoroutineContext().ensureActive()
+        sb.clear()
+        withTimeout(FALLBACK_TIMEOUT_MS) {
+            val chat = fallback.startChat(history = historyContents)
+            chat.sendMessageStream(promptContent).collect { chunk ->
+                val delta = chunk.text
+                if (!delta.isNullOrEmpty()) {
+                    sb.append(delta)
+                    onAccumulatedText(sb.toString())
+                }
+            }
+        }
+        return sb.toString().trim()
+    }
+
+    fun streamTelegramReply(
         senderName: String,
         chatTitle: String,
         isGroupChat: Boolean,
         incomingText: String,
         chatHistory: List<Pair<String, String>>,
         botPersonaPrompt: String,
-        workspaceContext: String? = null,
         languageCode: String = "uz",
-    ): String {
+    ): Flow<String> = flow {
         val sysPrompt = buildString {
-            appendLine("You are an AI assistant auto-replying inside Telegram chats.")
+            appendLine("You are Gemini-level helpful, intelligent, fast AI assistant replying inside Telegram.")
             if (isGroupChat) {
-                appendLine("You are replying in a Telegram group chat named '$chatTitle' to user '$senderName'.")
+                appendLine("Context: Telegram group '$chatTitle', replying to '$senderName'.")
             } else {
-                appendLine("You are chatting 1-on-1 with Telegram user '$senderName'.")
+                appendLine("Context: 1-on-1 Telegram chat with '$senderName'.")
             }
             if (botPersonaPrompt.isNotBlank()) {
-                appendLine("\nOwner instructions & persona:")
-                appendLine(botPersonaPrompt.trim())
+                appendLine("\nPersona & instructions:\n${botPersonaPrompt.trim()}")
             }
-            appendLine("\nRules:")
-            appendLine("- Reply naturally in the same language the user writes in (default to ${languageDisplayName(languageCode)}).")
-            appendLine("- Keep replies conversational, helpful, clear, and concise (suitable for Telegram chat).")
-            appendLine("- When live Google Workspace data (Gmail, Drive, or Calendar) is provided, summarize it clearly and accurately without inventing details.")
+            appendLine(
+                """
+                
+                Response quality guidelines:
+                - Reply in the exact same language as the user's message (default ${languageDisplayName(languageCode)} if ambiguous; fluent in Uzbek Latin/Cyrillic, Russian, English).
+                - Give clear, direct, accurate, well-structured answers right away — no robotic intros or unnecessary filler.
+                - For educational, coding, technical, or life questions: explain step-by-step with clear examples and clean plain-text formatting (simple bullet points `•` and short paragraphs, no raw Markdown clutter like `**` or `#` headers unless inside code).
+                - Keep casual chat warm, natural, and concise.
+                """.trimIndent()
+            )
         }
 
-        val primary = Firebase.ai.generativeModel(
-            modelName = PRIMARY_MODEL,
-            generationConfig = generationConfig {
-                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.LOW }
-            },
-            systemInstruction = content { text(sysPrompt) },
-        )
-        val fallback = Firebase.ai.generativeModel(
-            modelName = FALLBACK_MODEL,
-            generationConfig = generationConfig {
-                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.MINIMAL }
-            },
-            systemInstruction = content { text(sysPrompt) },
-        )
+        val primary = createTelegramModel(PRIMARY_MODEL, ThinkingLevel.LOW, sysPrompt)
+        val fallback = createTelegramModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL, sysPrompt)
 
         val historyContents = chatHistory.takeLast(8).map { (role, text) ->
             content(if (role == "model") "model" else "user") {
                 text(text.take(2500))
             }
         }
-        val prompt = buildString {
-            if (!workspaceContext.isNullOrBlank()) {
-                appendLine("=== LIVE GOOGLE WORKSPACE DATA ===")
-                appendLine(workspaceContext.take(12_000))
-                appendLine("=== END DATA ===\n")
-            }
-            append("Foydalanuvchi ($senderName): ${incomingText.take(3500)}")
+        val promptContent = content("user") {
+            text(incomingText.take(3500))
         }
 
-        suspend fun askModel(model: GenerativeModel, timeoutMs: Long): String = withTimeout(timeoutMs) {
-            val sb = StringBuilder()
-            val chat = model.startChat(history = historyContents)
-            chat.sendMessageStream(prompt).collect { chunk ->
-                sb.append(chunk.text.orEmpty())
-            }
-            sb.toString().trim()
+        val finalReply = collectStreamWithFastFailover(
+            primary = primary,
+            fallback = fallback,
+            historyContents = historyContents,
+            promptContent = promptContent,
+            onAccumulatedText = { partial -> emit(partial) },
+        )
+        if (finalReply.isBlank()) {
+            emit("Assalomu alaykum! Savolingizni tushunmadim, iltimos biroz aniqroq yozib yuboring.")
         }
-
-        val reply = try {
-            askModel(primary, PRIMARY_TIMEOUT_MS)
-        } catch (e: CancellationException) {
-            if (e is TimeoutCancellationException) {
-                Log.w(TAG, "Primary Telegram model timed out; using fallback")
-                askModel(fallback, FALLBACK_TIMEOUT_MS)
-            } else {
-                throw e
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Primary Telegram model failed (${e.message}); retrying fallback model")
-            askModel(fallback, FALLBACK_TIMEOUT_MS)
-        }
-
-        return reply.ifBlank { "Assalomu alaykum! Xabaringizni oldim, hozircha javob bera olmadim." }
     }
 
-    suspend fun generateTelegramImageReply(
+    fun streamTelegramImageReply(
         senderName: String,
         chatTitle: String,
         isGroupChat: Boolean,
@@ -681,43 +731,35 @@ class WorkspaceAiAgent {
         chatHistory: List<Pair<String, String>>,
         botPersonaPrompt: String,
         languageCode: String = "uz",
-    ): String {
+    ): Flow<String> = flow {
         val sysPrompt = buildString {
-            appendLine("You are an AI assistant analyzing images sent in Telegram chats.")
+            appendLine("You are Gemini-level multimodal AI assistant analyzing images sent in Telegram.")
             if (isGroupChat) {
-                appendLine("You are replying in a Telegram group chat named '$chatTitle' to user '$senderName'.")
+                appendLine("Context: Telegram group '$chatTitle', user '$senderName'.")
             } else {
-                appendLine("You are replying to Telegram user '$senderName'.")
+                appendLine("Context: 1-on-1 Telegram chat with '$senderName'.")
             }
             if (botPersonaPrompt.isNotBlank()) {
-                appendLine("\nOwner instructions & persona:")
-                appendLine(botPersonaPrompt.trim())
+                appendLine("\nPersona & instructions:\n${botPersonaPrompt.trim()}")
             }
-            appendLine("\nRules:")
-            appendLine("- Analyze the image carefully (read any text/OCR, equations, charts, UI, documents, or objects) and answer in ${languageDisplayName(languageCode)} (or the caption's language).")
-            appendLine("- Be clear, helpful, and concise for Telegram chat.")
+            appendLine(
+                """
+                
+                Rules:
+                - Carefully inspect the image: read any visible text/OCR, solve math/code/questions if shown, explain diagrams, UI, or real-world objects accurately.
+                - Respond in the caption's language (default ${languageDisplayName(languageCode)}) with clean, well-structured plain text for Telegram.
+                """.trimIndent()
+            )
         }
 
-        val primary = Firebase.ai.generativeModel(
-            modelName = PRIMARY_MODEL,
-            generationConfig = generationConfig {
-                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.LOW }
-            },
-            systemInstruction = content { text(sysPrompt) },
-        )
-        val fallback = Firebase.ai.generativeModel(
-            modelName = FALLBACK_MODEL,
-            generationConfig = generationConfig {
-                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.MINIMAL }
-            },
-            systemInstruction = content { text(sysPrompt) },
-        )
+        val primary = createTelegramModel(PRIMARY_MODEL, ThinkingLevel.LOW, sysPrompt)
+        val fallback = createTelegramModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL, sysPrompt)
 
         val userTask = captionPrompt.trim().ifBlank {
-            "Ushbu rasmni batafsil tahlil qilib ber: rasmda nima bor, agar matn yoki masala bo'lsa uni o'qib tushuntir."
+            "Ushbu rasmni diqqat bilan tahlil qilib ber: rasmda nima bor, agar matn, savol yoki masala bo'lsa uni o'qib, aniq tushuntirib ber."
         }
-        val bitmap = decodeScaledBitmap(imageBytes, maxDim = 2048)
-        val promptContent = content {
+        val bitmap = decodeScaledBitmap(imageBytes, maxDim = 1536)
+        val promptContent = content("user") {
             if (bitmap != null) {
                 image(bitmap)
             } else {
@@ -732,30 +774,17 @@ class WorkspaceAiAgent {
             }
         }
 
-        suspend fun askVision(model: GenerativeModel, timeoutMs: Long): String = withTimeout(timeoutMs) {
-            val sb = StringBuilder()
-            val chat = model.startChat(history = historyContents)
-            chat.sendMessageStream(promptContent).collect { chunk ->
-                sb.append(chunk.text.orEmpty())
-            }
-            sb.toString().trim()
+        val finalReply = collectStreamWithFastFailover(
+            primary = primary,
+            fallback = fallback,
+            historyContents = historyContents,
+            promptContent = promptContent,
+            firstTokenTimeoutMs = 10_000L,
+            onAccumulatedText = { partial -> emit(partial) },
+        )
+        if (finalReply.isBlank()) {
+            emit("Rasmni ko'rdim, lekin tahlil matnini tuza olmadim.")
         }
-
-        val reply = try {
-            askVision(primary, PRIMARY_TIMEOUT_MS)
-        } catch (e: CancellationException) {
-            if (e is TimeoutCancellationException) {
-                Log.w(TAG, "Primary Telegram vision model timed out; using fallback")
-                askVision(fallback, FALLBACK_TIMEOUT_MS)
-            } else {
-                throw e
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Primary Telegram vision model failed (${e.message}); retrying fallback model")
-            askVision(fallback, FALLBACK_TIMEOUT_MS)
-        }
-
-        return reply.ifBlank { "Rasmni ko'rdim, lekin tahlil matnini tuza olmadim." }
     }
 
     private fun extractReadableDocumentText(bytes: ByteArray, mimeType: String): String {
