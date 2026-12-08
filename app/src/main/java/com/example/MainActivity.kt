@@ -58,6 +58,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.core.DriveFileActions
+import com.example.core.TelegramBotController
 import com.example.core.configureAppCheck
 import com.example.data.ai.WorkspaceAiAgent
 import com.example.data.repository.FirestoreRepository
@@ -91,6 +92,7 @@ class MainActivity : ComponentActivity() {
 
         // Step 1: Configure App Check with launch intent before any UI or Firebase operations
         configureAppCheck(this, intent)
+        TelegramBotController.autoStartIfEnabled(applicationContext)
 
         enableEdgeToEdge()
         setContent {

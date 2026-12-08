@@ -1,0 +1,34 @@
+# ====== MAJBURIY SOZLAMALAR ======
+
+# 1) Telegram bot tokeni — @BotFather dan olinadi
+TELEGRAM_BOT_TOKEN=123456789:AAExampleTokenFromBotFather
+
+# 2) Sun'iy intellekt xizmatining API kaliti
+AI_API_KEY=sk-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+
+# ====== IXTIYORIY SOZLAMALAR ======
+
+# API manzili. OpenAI uchun shu holicha qoldiring.
+# OpenRouter: https://openrouter.ai/api/v1
+# Google Gemini (OpenAI-mos rejim): https://generativelanguage.googleapis.com/v1beta/openai/
+# Groq: https://api.groq.com/openai/v1
+AI_BASE_URL=https://api.openai.com/v1
+
+# Model nomi (tanlangan xizmatga mos bo'lishi kerak)
+# OpenAI: gpt-4o-mini | OpenRouter: openai/gpt-4o-mini | Gemini: gemini-2.0-flash
+AI_MODEL=gpt-4o-mini
+
+# Botning xarakteri va vazifasi
+SYSTEM_PROMPT=Siz foydalanuvchilarga yordam beradigan aqlli va xushmuomala assistentsiz. Foydalanuvchi qaysi tilda yozsa, o'sha tilda javob bering. Javoblar aniq, foydali va qisqa bo'lsin.
+
+# Nechta oldingi xabar eslab qolinsin (juftlik: savol + javob)
+MAX_HISTORY_MESSAGES=20
+
+# Javobning maksimal uzunligi (token)
+MAX_TOKENS=800
+
+# Javobning ijodkorlik darajasi (0.0 - 2.0)
+TEMPERATURE=0.7
+
+# Suhbat tarixi saqlanadigan fayl
+HISTORY_FILE=data/history.json

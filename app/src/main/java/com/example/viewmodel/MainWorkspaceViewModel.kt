@@ -557,8 +557,7 @@ class MainWorkspaceViewModel(
                     }
                 }
 
-                if (firstDisabledError != null) {
-                    val disabledErr = firstDisabledError!!
+                firstDisabledError?.let { disabledErr ->
                     _agentError.value = WorkspaceErrorState(
                         message = disabledErr.message ?: "${disabledErr.apiService} Google Cloud loyihada yoqilmagan.",
                         activationUrl = disabledErr.activationUrl,

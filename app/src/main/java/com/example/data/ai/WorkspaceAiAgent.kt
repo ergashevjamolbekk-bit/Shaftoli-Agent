@@ -601,6 +601,8 @@ class WorkspaceAiAgent {
     ): GenerativeModel = Firebase.ai.generativeModel(
         modelName = modelName,
         generationConfig = generationConfig {
+            temperature = 0.7f
+            maxOutputTokens = 1200
             thinkingConfig = thinkingConfig {
                 thinkingLevel = level
             }
@@ -613,7 +615,7 @@ class WorkspaceAiAgent {
         fallback: GenerativeModel,
         historyContents: List<Content>,
         promptContent: Content,
-        firstTokenTimeoutMs: Long = 8_000L,
+        firstTokenTimeoutMs: Long = 5_000L,
         onAccumulatedText: suspend (String) -> Unit,
     ): String {
         val sb = StringBuilder()
@@ -645,7 +647,7 @@ class WorkspaceAiAgent {
             }
         } catch (e: CancellationException) {
             if (!currentCoroutineContext().isActive) throw e
-            Log.w(TAG, "Primary Telegram stream cancelled cleanly; switching to fast fallback")
+            Log.w(TAG, "Primary Telegram stream cancelled cleanly; switching to fallback")
         } catch (e: Exception) {
             if (!isTransientAiFailure(e)) throw e
             Log.w(TAG, "Primary Telegram stream transient error (${e.message}); switching to fallback")
@@ -676,7 +678,7 @@ class WorkspaceAiAgent {
         languageCode: String = "uz",
     ): Flow<String> = flow {
         val sysPrompt = buildString {
-            appendLine("You are Gemini-level helpful, intelligent, fast AI assistant replying inside Telegram.")
+            appendLine("You are a fast, smart, polite AI assistant replying inside Telegram.")
             if (isGroupChat) {
                 appendLine("Context: Telegram group '$chatTitle', replying to '$senderName'.")
             } else {
@@ -688,19 +690,19 @@ class WorkspaceAiAgent {
             appendLine(
                 """
                 
-                Response quality guidelines:
-                - Reply in the exact same language as the user's message (default ${languageDisplayName(languageCode)} if ambiguous; fluent in Uzbek Latin/Cyrillic, Russian, English).
-                - Give clear, direct, accurate, well-structured answers right away — no robotic intros or unnecessary filler.
-                - For educational, coding, technical, or life questions: explain step-by-step with clear examples and clean plain-text formatting (simple bullet points `•` and short paragraphs, no raw Markdown clutter like `**` or `#` headers unless inside code).
-                - Keep casual chat warm, natural, and concise.
+                Rules:
+                - Reply in the exact same language as the user's message (default ${languageDisplayName(languageCode)}; fluent in Uzbek Latin/Cyrillic, Russian, English).
+                - Keep answers accurate, helpful, natural, and concise — never invent facts you don't know.
+                - Use clean plain-text formatting for Telegram (simple `•` bullets and short paragraphs).
                 """.trimIndent()
             )
         }
 
-        val primary = createTelegramModel(PRIMARY_MODEL, ThinkingLevel.LOW, sysPrompt)
-        val fallback = createTelegramModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL, sysPrompt)
+        // Flash-Lite + MINIMAL thinking gives sub-second TTFT for fast Telegram chats; falls back to Flagship if overloaded.
+        val fastPrimary = createTelegramModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL, sysPrompt)
+        val qualityFallback = createTelegramModel(PRIMARY_MODEL, ThinkingLevel.LOW, sysPrompt)
 
-        val historyContents = chatHistory.takeLast(8).map { (role, text) ->
+        val historyContents = chatHistory.takeLast(20).map { (role, text) ->
             content(if (role == "model") "model" else "user") {
                 text(text.take(2500))
             }
@@ -710,14 +712,15 @@ class WorkspaceAiAgent {
         }
 
         val finalReply = collectStreamWithFastFailover(
-            primary = primary,
-            fallback = fallback,
+            primary = fastPrimary,
+            fallback = qualityFallback,
             historyContents = historyContents,
             promptContent = promptContent,
+            firstTokenTimeoutMs = 5_000L,
             onAccumulatedText = { partial -> emit(partial) },
         )
         if (finalReply.isBlank()) {
-            emit("Assalomu alaykum! Savolingizni tushunmadim, iltimos biroz aniqroq yozib yuboring.")
+            emit("Kechirasiz, javob shakllantira olmadim. Savolni boshqacha yozib ko'ring.")
         }
     }
 

@@ -1,10 +1,13 @@
 package com.example.ui.screens
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
+import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -285,6 +288,23 @@ fun TelegramBotScreen(
                         onShowMessage("Bot sozlamalari saqlandi.")
                     },
                     onOpenMessagesTab = { activeSectionTab = 1 },
+                    showBatteryOptimizationHint = remember(context, uiState.isRunning) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                            pm != null && !pm.isIgnoringBatteryOptimizations(context.packageName)
+                        } else {
+                            false
+                        }
+                    },
+                    onOpenBatterySettings = {
+                        runCatching {
+                            context.startActivity(
+                                Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                            )
+                        }.onFailure {
+                            onShowMessage("Qurilma batareya sozlamalarini ochib bo'lmadi.")
+                        }
+                    },
                 )
             } else {
                 MessagesFoldersContent(
@@ -391,6 +411,8 @@ private fun ControlSectionContent(
     onSelectReplyMode: (String) -> Unit,
     onSaveSettings: () -> Unit,
     onOpenMessagesTab: () -> Unit,
+    showBatteryOptimizationHint: Boolean,
+    onOpenBatterySettings: () -> Unit,
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -460,6 +482,59 @@ private fun ControlSectionContent(
                             )
                             Spacer(Modifier.width(6.dp))
                             Text("BotFather-ni ochish")
+                        }
+                    }
+                }
+            }
+        }
+
+        if (showBatteryOptimizationHint) {
+            item {
+                Card(
+                    shape = MaterialTheme.shapes.large,
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.55f),
+                    ),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Info,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.tertiary,
+                            )
+                            Text(
+                                text = "Ilova yopiq bo'lganda ham ishlashi uchun",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                        Text(
+                            text = "Bot ilova yopilganda va ekran o'chganda ham uzluksiz javob berishi uchun qurilma batareya cheklovini 'Cheklanmagan' (Unrestricted) qilib qo'ying.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        OutlinedButton(
+                            onClick = onOpenBatterySettings,
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("battery_optimization_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.OpenInNew,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text("Batareya sozlamalarini ochish")
                         }
                     }
                 }

@@ -2,6 +2,7 @@ package com.example.data.repository
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -39,6 +40,7 @@ data class TelegramUpdateItem(
     val photoMimeType: String?,
     val businessConnectionId: String?,
     val isGroupChat: Boolean,
+    val isUnsupportedMedia: Boolean = false,
     val timestampSec: Long,
 )
 
@@ -50,6 +52,8 @@ data class TelegramUpdatesBatch(
 
 class TelegramBotApiClient(
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
+        .connectionPool(ConnectionPool(6, 5, TimeUnit.MINUTES))
+        .retryOnConnectionFailure(true)
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(35, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
@@ -58,6 +62,34 @@ class TelegramBotApiClient(
     companion object {
         private const val GROUP_ANONYMOUS_BOT_ID = 1087968824L
         private const val MAX_TELEGRAM_IMAGE_BYTES = 15 * 1024 * 1024
+        const val TELEGRAM_MSG_LIMIT = 4000
+
+        /**
+         * Splits long replies cleanly at newline or whitespace boundaries (matching bot.py split_message).
+         */
+        fun splitTelegramMessage(text: String, limit: Int = TELEGRAM_MSG_LIMIT): List<String> {
+            val clean = text.trim()
+            if (clean.isEmpty()) return emptyList()
+            if (clean.length <= limit) return listOf(clean)
+
+            val parts = mutableListOf<String>()
+            var remaining = clean
+            while (remaining.length > limit) {
+                var cut = remaining.lastIndexOf('\n', startIndex = limit)
+                if (cut < limit / 2) {
+                    cut = remaining.lastIndexOf(' ', startIndex = limit)
+                }
+                if (cut < limit / 2) {
+                    cut = limit
+                }
+                parts.add(remaining.substring(0, cut).trimEnd())
+                remaining = remaining.substring(cut).trimStart()
+            }
+            if (remaining.isNotEmpty()) {
+                parts.add(remaining)
+            }
+            return parts
+        }
     }
 
     private val businessConnectionOwners = ConcurrentHashMap<String, Long>()
@@ -258,7 +290,12 @@ class TelegramBotApiClient(
                 ?: msg.optString("caption").takeIf { it.isNotBlank() }
                 ?: ""
 
-            if (rawText.isBlank() && photoFileId == null) continue
+            val hasUnsupportedMedia = photoFileId == null && (
+                msg.has("voice") || msg.has("video") || msg.has("audio") ||
+                    msg.has("video_note") || msg.has("document")
+                )
+
+            if (rawText.isBlank() && photoFileId == null && !hasUnsupportedMedia) continue
 
             val firstName = fromObj.optString("first_name", "").trim()
             val lastName = fromObj.optString("last_name", "").trim()
@@ -294,6 +331,7 @@ class TelegramBotApiClient(
                     photoMimeType = photoMimeType,
                     businessConnectionId = businessConnectionId,
                     isGroupChat = isGroup,
+                    isUnsupportedMedia = hasUnsupportedMedia && rawText.isBlank(),
                     timestampSec = msg.optLong("date", System.currentTimeMillis() / 1000L),
                 )
             )
@@ -391,13 +429,12 @@ class TelegramBotApiClient(
         messageThreadId: Int? = null,
         businessConnectionId: String? = null,
     ) = withContext(Dispatchers.IO) {
-        val cleanText = text.trim().ifBlank { return@withContext }
-        val chunks = cleanText.chunked(3900)
-        chunks.forEachIndexed { idx, chunk ->
+        val parts = splitTelegramMessage(text, TELEGRAM_MSG_LIMIT)
+        parts.forEachIndexed { idx, part ->
             sendMessageReturningId(
                 botToken = botToken,
                 chatId = chatId,
-                text = chunk,
+                text = part,
                 replyToMessageId = if (idx == 0) replyToMessageId else null,
                 messageThreadId = messageThreadId,
                 businessConnectionId = businessConnectionId,
