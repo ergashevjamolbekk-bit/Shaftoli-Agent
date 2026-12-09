@@ -1,10 +1,7 @@
 package com.example.core
 
 import android.content.Context
-import android.content.Intent
-import android.os.PowerManager
 import android.util.Log
-import androidx.core.content.ContextCompat
 import com.example.BuildConfig
 import com.example.data.ai.OpenAiCompatibleClient
 import com.example.data.ai.WorkspaceAiAgent
@@ -12,7 +9,6 @@ import com.example.data.repository.TelegramBotApiClient
 import com.example.data.repository.TelegramBotAuthException
 import com.example.data.repository.TelegramBotConflictException
 import com.example.data.repository.TelegramUpdateItem
-import com.example.service.TelegramBotForegroundService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -147,12 +143,6 @@ object TelegramBotController {
     private var activePollingToken: String? = null
 
     @Volatile
-    private var notificationUpdater: ((title: String, text: String) -> Unit)? = null
-
-    @Volatile
-    private var fatalStopCallback: (() -> Unit)? = null
-
-    @Volatile
     private var initialized = false
 
     private val _uiState = MutableStateFlow(TelegramBotUiState())
@@ -244,26 +234,6 @@ object TelegramBotController {
             )
         }
         initialized = true
-    }
-
-    fun isBotPersistentlyEnabled(context: Context): Boolean {
-        init(context)
-        val appCtx = context.applicationContext
-        val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val hasValidToken = isUsableToken(_uiState.value.config.botToken)
-        if (!hasValidToken) return false
-        return if (prefs.contains(KEY_BOT_ENABLED)) {
-            prefs.getBoolean(KEY_BOT_ENABLED, false)
-        } else {
-            isUsableToken(BuildConfig.TELEGRAM_BOT_TOKEN)
-        }
-    }
-
-    fun autoStartIfEnabled(context: Context) {
-        val appCtx = context.applicationContext
-        if (isBotPersistentlyEnabled(appCtx)) {
-            startBot(appCtx)
-        }
     }
 
     fun updateSettings(
@@ -452,18 +422,9 @@ object TelegramBotController {
 
         appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
             .putBoolean(KEY_BOT_ENABLED, true)
-            .commit()
+            .apply()
 
         ensurePollingLoop(appCtx)
-
-        runCatching {
-            val intent = Intent(appCtx, TelegramBotForegroundService::class.java).apply {
-                action = TelegramBotForegroundService.ACTION_START_BOT
-            }
-            ContextCompat.startForegroundService(appCtx, intent)
-        }.onFailure { err ->
-            Log.w(TAG, "Foreground service start warning: ${err.message}")
-        }
 
         return Result.success(Unit)
     }
@@ -473,23 +434,11 @@ object TelegramBotController {
         val appCtx = context.applicationContext
         appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
             .putBoolean(KEY_BOT_ENABLED, false)
-            .commit()
+            .apply()
 
-        TelegramBotForegroundService.cancelWatchdog(appCtx)
-        detachServicePollingOnly()
-
-        val stopIntent = Intent(appCtx, TelegramBotForegroundService::class.java).apply {
-            action = TelegramBotForegroundService.ACTION_STOP_BOT
-        }
-        runCatching { appCtx.stopService(stopIntent) }
-    }
-
-    fun detachServicePollingOnly() {
         pollingJob?.cancel()
         pollingJob = null
         activePollingToken = null
-        notificationUpdater = null
-        fatalStopCallback = null
         _uiState.update {
             it.copy(
                 isRunning = false,
@@ -513,26 +462,6 @@ object TelegramBotController {
                 ?.remove(KEY_LOGS_JSON)
                 ?.putInt(KEY_REPLIED_COUNT, 0)
                 ?.apply()
-        }
-    }
-
-    fun attachServiceAndEnsurePolling(
-        serviceContext: Context,
-        onNotificationUpdate: (title: String, text: String) -> Unit,
-        onFatalStop: () -> Unit,
-    ) {
-        init(serviceContext)
-        notificationUpdater = onNotificationUpdate
-        fatalStopCallback = onFatalStop
-        ensurePollingLoop(serviceContext.applicationContext)
-
-        val state = _uiState.value
-        val botLabel = state.config.botUsername.takeIf { it.isNotBlank() }?.let { "@$it" } ?: "Telegram AI Bot"
-        if (state.isRunning) {
-            onNotificationUpdate(
-                "Telegram AI Bot faol ($botLabel)",
-                "Ilova yopiq bo'lsa ham ishlaydi • Javoblar: ${state.repliedCount}",
-            )
         }
     }
 
@@ -578,14 +507,10 @@ object TelegramBotController {
                     it.copy(
                         config = syncedConfig,
                         isRunning = true,
-                        statusText = "Faol (@${me.username}) — Fonda tezkor ishlamoqda",
+                        statusText = "Faol (@${me.username}) — Ilova ichida ishlamoqda",
                         lastError = null,
                     )
                 }
-                notificationUpdater?.invoke(
-                    "Telegram AI Bot faol (@${me.username})",
-                    "Fonda tezkor ishlamoqda • Javoblar: ${_uiState.value.repliedCount}",
-                )
 
                 while (isActive) {
                     val currentToken = _uiState.value.config.botToken.trim()
@@ -647,7 +572,6 @@ object TelegramBotController {
                             )
                         }
                         activePollingToken = null
-                        fatalStopCallback?.invoke()
                         return@launch
                     } catch (e: TelegramBotConflictException) {
                         Log.w(TAG, "Polling conflict: ${e.message}")
@@ -681,7 +605,6 @@ object TelegramBotController {
                     )
                 }
                 activePollingToken = null
-                fatalStopCallback?.invoke()
             }
         }
     }
@@ -879,13 +802,6 @@ object TelegramBotController {
             return
         }
 
-        val pm = appCtx.getSystemService(Context.POWER_SERVICE) as? PowerManager
-        val wakeLock = runCatching {
-            pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "$TAG:ReplyWakeLock")?.apply {
-                acquire(25_000L)
-            }
-        }.getOrNull()
-
         try {
             _uiState.update {
                 it.copy(statusText = "${item.chatTitle} chatiga javob yozilmoqda...")
@@ -1029,17 +945,12 @@ object TelegramBotController {
             )
 
             val botLabel = cfg.botUsername.takeIf { it.isNotBlank() }?.let { "@$it" } ?: "Telegram Bot"
-            val newCount = _uiState.value.repliedCount
             _uiState.update {
                 it.copy(
-                    statusText = "Faol ($botLabel) — Fonda tezkor ishlamoqda",
+                    statusText = "Faol ($botLabel) — Ilova ichida ishlamoqda",
                     lastError = null,
                 )
             }
-            notificationUpdater?.invoke(
-                "Telegram AI Bot faol ($botLabel)",
-                "Oxirgi javob: ${item.chatTitle} • Jami: $newCount",
-            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -1075,12 +986,8 @@ object TelegramBotController {
             _uiState.update {
                 it.copy(
                     lastError = errMsg,
-                    statusText = "Faol ($botLabel) — Fonda tezkor ishlamoqda",
+                    statusText = "Faol ($botLabel) — Ilova ichida ishlamoqda",
                 )
-            }
-        } finally {
-            runCatching {
-                if (wakeLock?.isHeld == true) wakeLock.release()
             }
         }
     }
