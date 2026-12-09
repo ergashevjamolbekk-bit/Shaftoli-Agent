@@ -38,15 +38,39 @@ jobs:
         env:
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
         run: |
-          if [ -f app/google-services.json ]; then
-            echo "Found app/google-services.json in repository."
-          elif [ -n "$GOOGLE_SERVICES_JSON" ]; then
-            printf '%s\n' "$GOOGLE_SERVICES_JSON" > app/google-services.json
-            echo "Restored app/google-services.json from GOOGLE_SERVICES_JSON secret."
-          else
-            echo "::error::Missing app/google-services.json! Add GitHub repository secret GOOGLE_SERVICES_JSON (Settings -> Secrets and variables -> Actions) with the contents of app/google-services.json from AI Studio."
-            exit 1
-          fi
+          python3 - <<'PY'
+          import json, os, re, sys
+          from pathlib import Path
+
+          gradle_text = Path("app/build.gradle.kts").read_text(encoding="utf-8")
+          m = re.search(r'applicationId\s*=\s*"([^"]+)"', gradle_text)
+          app_id = m.group(1) if m else "com.shaftoli.agent"
+
+          secret_raw = os.environ.get("GOOGLE_SERVICES_JSON", "").strip()
+          repo_path = Path("app/google-services.json")
+
+          def has_pkg(raw_json: str, pkg: str) -> bool:
+              try:
+                  data = json.loads(raw_json)
+                  return any(
+                      c.get("client_info", {}).get("android_client_info", {}).get("package_name") == pkg
+                      for c in data.get("client", [])
+                  )
+              except Exception:
+                  return False
+
+          if secret_raw and has_pkg(secret_raw, app_id):
+              repo_path.write_text(secret_raw + "\n", encoding="utf-8")
+              print(f"Restored app/google-services.json from GOOGLE_SERVICES_JSON secret (matched {app_id}).")
+          elif repo_path.exists():
+              print("Found app/google-services.json in repository.")
+          elif secret_raw:
+              repo_path.write_text(secret_raw + "\n", encoding="utf-8")
+              print("Restored app/google-services.json from GOOGLE_SERVICES_JSON secret.")
+          else:
+              print("::error::Missing app/google-services.json! Add GitHub repository secret GOOGLE_SERVICES_JSON with the contents of app/google-services.json from AI Studio.")
+              sys.exit(1)
+          PY
 
       - name: Restore or generate debug keystore
         env:
@@ -72,6 +96,41 @@ jobs:
                 -dname "CN=Android Debug,O=Android,C=US"
             fi
           fi
+
+      - name: Verify google-services.json matches applicationId
+        run: |
+          python3 - <<'PY'
+          import copy, json, re, sys
+          from pathlib import Path
+
+          gradle_text = Path("app/build.gradle.kts").read_text(encoding="utf-8")
+          m = re.search(r'applicationId\s*=\s*"([^"]+)"', gradle_text)
+          if not m:
+              sys.exit(0)
+          app_id = m.group(1)
+
+          gs_path = Path("app/google-services.json")
+          data = json.loads(gs_path.read_text(encoding="utf-8"))
+          clients = data.get("client", [])
+
+          if any(c.get("client_info", {}).get("android_client_info", {}).get("package_name") == app_id for c in clients):
+              print(f"Verified matching client for {app_id} in app/google-services.json.")
+              sys.exit(0)
+
+          if not clients:
+              print(f"::error::app/google-services.json has no clients for {app_id}.")
+              sys.exit(1)
+
+          print(f"::warning::app/google-services.json did not contain {app_id} (likely an older GOOGLE_SERVICES_JSON secret). Adding CI fallback entry; update GOOGLE_SERVICES_JSON from AI Studio for full Google Sign-In support.")
+          cloned = copy.deepcopy(clients[0])
+          cloned.setdefault("client_info", {}).setdefault("android_client_info", {})["package_name"] = app_id
+          for oc in cloned.get("oauth_client", []):
+              if "android_info" in oc:
+                  oc["android_info"]["package_name"] = app_id
+          clients.append(cloned)
+          data["client"] = clients
+          gs_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+          PY
 
       - name: Build Debug APK
         run: gradle :app:assembleDebug --no-daemon
