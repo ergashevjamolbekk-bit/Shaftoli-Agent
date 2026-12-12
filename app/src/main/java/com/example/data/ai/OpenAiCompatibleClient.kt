@@ -231,110 +231,151 @@ class OpenAiCompatibleClient(
             }
         )
 
-        val payload = JSONObject().apply {
-            if (systemPrompt.isNotBlank()) {
-                put(
-                    "system_instruction",
-                    JSONObject().apply {
+        val attemptPlan = buildList {
+            val modelsToTry = linkedSetOf(cleanModel, "gemini-3.5-flash-lite", "gemini-3.8-flash")
+            modelsToTry.forEach { add(it to true) }
+            add(cleanModel to false)
+            if (cleanModel != "gemini-3.5-flash-lite") {
+                add("gemini-3.5-flash-lite" to false)
+            }
+        }
+
+        withContext(Dispatchers.IO) {
+            var lastFailure: IOException? = null
+            var succeeded = false
+
+            for ((targetModel, useSearch) in attemptPlan) {
+                val payload = JSONObject().apply {
+                    if (systemPrompt.isNotBlank()) {
                         put(
-                            "parts",
-                            JSONArray().apply {
-                                put(JSONObject().apply { put("text", systemPrompt.trim()) })
+                            "system_instruction",
+                            JSONObject().apply {
+                                put(
+                                    "parts",
+                                    JSONArray().apply {
+                                        put(JSONObject().apply { put("text", systemPrompt.trim()) })
+                                    }
+                                )
                             }
                         )
                     }
-                )
+                    put("contents", contentsJson)
+                    if (useSearch) {
+                        put(
+                            "tools",
+                            JSONArray().apply {
+                                put(JSONObject().apply { put("google_search", JSONObject()) })
+                            }
+                        )
+                    }
+                    put(
+                        "generationConfig",
+                        JSONObject().apply {
+                            put("temperature", temperature)
+                            put("maxOutputTokens", maxTokens)
+                        }
+                    )
+                }
+
+                val req = Request.Builder()
+                    .url("$cleanBase/models/$targetModel:streamGenerateContent?alt=sse")
+                    .addHeader("x-goog-api-key", cleanKey)
+                    .addHeader("Content-Type", "application/json")
+                    .addHeader("Accept", "text/event-stream")
+                    .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                    .build()
+
+                try {
+                    httpClient.newCall(req).execute().use { response ->
+                        if (!response.isSuccessful) {
+                            val errBody = response.body?.string().orEmpty()
+                            val parsedMsg = runCatching {
+                                JSONObject(errBody).optJSONObject("error")?.optString("message")
+                            }.getOrNull()?.takeIf { it.isNotBlank() }
+                            val rawErr = parsedMsg ?: "Gemini API xatoligi (HTTP ${response.code})"
+                            val retryableStatus = response.code == 429 || response.code == 404 ||
+                                (response.code == 400 && useSearch)
+                            if (retryableStatus) {
+                                lastFailure = GeminiHttpFailure(response.code, rawErr)
+                                return@use
+                            }
+                            throw IOException(rawErr)
+                        }
+
+                        val source = response.body?.source()
+                            ?: throw IOException("Gemini serveridan bo'sh javob keldi.")
+
+                        val accumulated = StringBuilder()
+                        val sources = LinkedHashMap<String, String>()
+                        while (!source.exhausted()) {
+                            val line = source.readUtf8Line() ?: break
+                            if (!line.startsWith("data:")) continue
+                            val dataStr = line.removePrefix("data:").trim()
+                            if (dataStr == "[DONE]" || dataStr.isBlank()) {
+                                if (dataStr == "[DONE]") break
+                                continue
+                            }
+
+                            val chunkObj = runCatching { JSONObject(dataStr) }.getOrNull() ?: continue
+                            val candidates = chunkObj.optJSONArray("candidates") ?: continue
+                            if (candidates.length() == 0) continue
+                            val cand = candidates.optJSONObject(0) ?: continue
+
+                            val parts = cand.optJSONObject("content")?.optJSONArray("parts")
+                            if (parts != null) {
+                                for (i in 0 until parts.length()) {
+                                    val part = parts.optJSONObject(i) ?: continue
+                                    if (part.optBoolean("thought", false)) continue
+                                    val deltaText = part.optString("text", "")
+                                    if (deltaText.isNotEmpty()) {
+                                        accumulated.append(deltaText)
+                                        send(accumulated.toString())
+                                    }
+                                }
+                            }
+
+                            val chunks = cand.optJSONObject("groundingMetadata")?.optJSONArray("groundingChunks")
+                            if (chunks != null) {
+                                for (i in 0 until chunks.length()) {
+                                    val web = chunks.optJSONObject(i)?.optJSONObject("web") ?: continue
+                                    val uri = web.optString("uri").trim()
+                                    if (uri.startsWith("http")) {
+                                        val title = web.optString("title").trim()
+                                            .ifBlank { uri.removePrefix("https://").removePrefix("http://").substringBefore("/") }
+                                        sources.putIfAbsent(uri, title)
+                                    }
+                                }
+                            }
+                        }
+                        if (accumulated.isBlank()) {
+                            throw IOException("Gemini API bo'sh javob qaytardi.")
+                        }
+                        if (sources.isNotEmpty() && "http" !in accumulated.toString()) {
+                            accumulated.append("\n\n🔎 Manbalar:")
+                            sources.entries.take(4).forEach { (uri, title) ->
+                                accumulated.append("\n• $title — $uri")
+                            }
+                            send(accumulated.toString())
+                        }
+                        succeeded = true
+                    }
+                } catch (e: GeminiHttpFailure) {
+                    lastFailure = e
+                }
+                if (succeeded) break
             }
-            put("contents", contentsJson)
-            put(
-                "tools",
-                JSONArray().apply {
-                    put(JSONObject().apply { put("google_search", JSONObject()) })
+
+            if (!succeeded) {
+                val failure = lastFailure
+                if (failure is GeminiHttpFailure && failure.code == 429) {
+                    throw IOException(
+                        "Gemini API bepul kvotasi (limiti) tugagan. Yangi Google Cloud loyihasidan API kalit oling, billing ulang yoki TG Bot → AI Modeli bo'limida 'Groq (Eng tez)' (console.groq.com — bepul va katta limit) ni tanlang."
+                    )
                 }
-            )
-            put(
-                "generationConfig",
-                JSONObject().apply {
-                    put("temperature", temperature)
-                    put("maxOutputTokens", maxTokens)
-                }
-            )
-        }
-
-        val req = Request.Builder()
-            .url("$cleanBase/models/$cleanModel:streamGenerateContent?alt=sse")
-            .addHeader("x-goog-api-key", cleanKey)
-            .addHeader("Content-Type", "application/json")
-            .addHeader("Accept", "text/event-stream")
-            .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
-            .build()
-
-        withContext(Dispatchers.IO) {
-            httpClient.newCall(req).execute().use { response ->
-                if (!response.isSuccessful) {
-                    val errBody = response.body?.string().orEmpty()
-                    val parsedMsg = runCatching {
-                        JSONObject(errBody).optJSONObject("error")?.optString("message")
-                    }.getOrNull()?.takeIf { it.isNotBlank() }
-                    throw IOException(parsedMsg ?: "Gemini API xatoligi (HTTP ${response.code})")
-                }
-
-                val source = response.body?.source()
-                    ?: throw IOException("Gemini serveridan bo'sh javob keldi.")
-
-                val accumulated = StringBuilder()
-                val sources = LinkedHashMap<String, String>()
-                while (!source.exhausted()) {
-                    val line = source.readUtf8Line() ?: break
-                    if (!line.startsWith("data:")) continue
-                    val dataStr = line.removePrefix("data:").trim()
-                    if (dataStr == "[DONE]" || dataStr.isBlank()) {
-                        if (dataStr == "[DONE]") break
-                        continue
-                    }
-
-                    val chunkObj = runCatching { JSONObject(dataStr) }.getOrNull() ?: continue
-                    val candidates = chunkObj.optJSONArray("candidates") ?: continue
-                    if (candidates.length() == 0) continue
-                    val cand = candidates.optJSONObject(0) ?: continue
-
-                    val parts = cand.optJSONObject("content")?.optJSONArray("parts")
-                    if (parts != null) {
-                        for (i in 0 until parts.length()) {
-                            val part = parts.optJSONObject(i) ?: continue
-                            if (part.optBoolean("thought", false)) continue
-                            val deltaText = part.optString("text", "")
-                            if (deltaText.isNotEmpty()) {
-                                accumulated.append(deltaText)
-                                send(accumulated.toString())
-                            }
-                        }
-                    }
-
-                    val chunks = cand.optJSONObject("groundingMetadata")?.optJSONArray("groundingChunks")
-                    if (chunks != null) {
-                        for (i in 0 until chunks.length()) {
-                            val web = chunks.optJSONObject(i)?.optJSONObject("web") ?: continue
-                            val uri = web.optString("uri").trim()
-                            if (uri.startsWith("http")) {
-                                val title = web.optString("title").trim()
-                                    .ifBlank { uri.removePrefix("https://").removePrefix("http://").substringBefore("/") }
-                                sources.putIfAbsent(uri, title)
-                            }
-                        }
-                    }
-                }
-                if (accumulated.isBlank()) {
-                    throw IOException("Gemini API bo'sh javob qaytardi.")
-                }
-                if (sources.isNotEmpty() && "http" !in accumulated.toString()) {
-                    accumulated.append("\n\n🔎 Manbalar:")
-                    sources.entries.take(4).forEach { (uri, title) ->
-                        accumulated.append("\n• $title — $uri")
-                    }
-                    send(accumulated.toString())
-                }
+                throw failure ?: IOException("Gemini API javob qaytarmadi.")
             }
         }
     }
+
+    private class GeminiHttpFailure(val code: Int, message: String) : IOException(message)
 }

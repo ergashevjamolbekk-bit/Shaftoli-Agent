@@ -216,12 +216,27 @@ class WorkspaceAiAgent {
         return "app check" in msg || "appcheck" in msg
     }
 
-    private fun wrapAppCheckErrorIfNeeded(e: Exception): Exception {
-        if (!isAppCheckFailure(e)) return e
-        return IllegalStateException(
-            "Firebase App Check tokeni yaroqsiz. Telefonning tizim vaqti va internetini tekshiring yoki TG Bot → AI Modeli bo'limida 'Gemini API (Kalit + Qidiruv)' rejimini tanlang.",
-            e,
-        )
+    private fun isQuotaFailure(e: Exception): Boolean {
+        if (e is QuotaExceededException) return true
+        val msg = e.message.orEmpty().lowercase()
+        return "quota" in msg || "resource_exhausted" in msg || "resource exhausted" in msg ||
+            "rate limit" in msg || "too many requests" in msg || Regex("\\b429\\b").containsMatchIn(msg)
+    }
+
+    private fun wrapAiFailureIfNeeded(e: Exception): Exception {
+        if (isAppCheckFailure(e)) {
+            return IllegalStateException(
+                "Firebase App Check tokeni yaroqsiz. Telefonning tizim vaqti va internetini tekshiring yoki TG Bot → AI Modeli bo'limida 'Gemini API (Kalit + Qidiruv)' yoxud 'Groq (Eng tez)' rejimini tanlang.",
+                e,
+            )
+        }
+        if (isQuotaFailure(e)) {
+            return IllegalStateException(
+                "Gemini kunlik/daqiqalik bepul kvotasi tugadi. Biroz kuting yoki TG Bot → AI Modeli bo'limida 'Groq (Eng tez)' (be'pul va katta limit) yoxud boshqa API kalit kiriting.",
+                e,
+            )
+        }
+        return e
     }
 
     private fun collectGroundingSources(
@@ -283,7 +298,7 @@ class WorkspaceAiAgent {
                     Log.w(TAG, "App Check failed on primary model; attempting single token refresh", e)
                     if (forceRefreshAppCheckToken()) continue
                 }
-                if (isAppCheckFailure(e)) throw wrapAppCheckErrorIfNeeded(e)
+                if (isAppCheckFailure(e)) throw wrapAiFailureIfNeeded(e)
                 if (!isTransientAiFailure(e)) throw e
                 Log.w(TAG, "Primary model hit transient error; falling back", e)
                 break
@@ -292,7 +307,7 @@ class WorkspaceAiAgent {
         return try {
             withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
         } catch (e: Exception) {
-            throw wrapAppCheckErrorIfNeeded(e)
+            throw wrapAiFailureIfNeeded(e)
         }
     }
 
@@ -699,6 +714,7 @@ class WorkspaceAiAgent {
         historyContents: List<Content>,
         promptContent: Content,
         firstTokenTimeoutMs: Long = 5_000L,
+        noSearchFallback: GenerativeModel? = null,
         onAccumulatedText: suspend (String) -> Unit,
     ): String {
         val sb = StringBuilder()
@@ -750,7 +766,7 @@ class WorkspaceAiAgent {
                     Log.w(TAG, "Telegram stream App Check failed; attempting single token refresh", e)
                     if (forceRefreshAppCheckToken()) continue
                 }
-                if (isAppCheckFailure(e)) throw wrapAppCheckErrorIfNeeded(e)
+                if (isAppCheckFailure(e)) throw wrapAiFailureIfNeeded(e)
                 if (!isTransientAiFailure(e)) throw e
                 Log.w(TAG, "Primary Telegram stream transient error (${e.message}); switching to fallback")
                 break
@@ -773,7 +789,28 @@ class WorkspaceAiAgent {
                 }
             }
         } catch (e: Exception) {
-            throw wrapAppCheckErrorIfNeeded(e)
+            if (noSearchFallback != null && isQuotaFailure(e)) {
+                Log.w(TAG, "Grounded search hit quota; retrying without googleSearch tool", e)
+                currentCoroutineContext().ensureActive()
+                sb.clear()
+                sources.clear()
+                try {
+                    withTimeout(FALLBACK_TIMEOUT_MS) {
+                        val chat = noSearchFallback.startChat(history = historyContents)
+                        chat.sendMessageStream(promptContent).collect { chunk ->
+                            val delta = chunk.text
+                            if (!delta.isNullOrEmpty()) {
+                                sb.append(delta)
+                                onAccumulatedText(sb.toString())
+                            }
+                        }
+                    }
+                } catch (fallbackErr: Exception) {
+                    throw wrapAiFailureIfNeeded(fallbackErr)
+                }
+            } else {
+                throw wrapAiFailureIfNeeded(e)
+            }
         }
         val footer = formatGroundingFooter(sources)
         if (footer.isNotBlank() && sb.isNotBlank() && "http" !in sb.toString()) {
@@ -817,6 +854,7 @@ class WorkspaceAiAgent {
         // Flash-Lite + MINIMAL thinking + Google Search grounding gives fast answers with real web data.
         val fastPrimary = createTelegramModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL, sysPrompt, enableGoogleSearch = true)
         val flashFallback = createTelegramModel(FLASH_MODEL, ThinkingLevel.LOW, sysPrompt, enableGoogleSearch = true)
+        val noSearchFallback = createTelegramModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL, sysPrompt, enableGoogleSearch = false)
 
         val historyContents = chatHistory.takeLast(20).map { (role, text) ->
             content(if (role == "model") "model" else "user") {
@@ -833,6 +871,7 @@ class WorkspaceAiAgent {
             historyContents = historyContents,
             promptContent = promptContent,
             firstTokenTimeoutMs = 12_000L,
+            noSearchFallback = noSearchFallback,
             onAccumulatedText = { partial -> send(partial) },
         )
         if (finalReply.isBlank()) {

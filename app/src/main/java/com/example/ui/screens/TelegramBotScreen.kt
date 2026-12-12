@@ -780,6 +780,16 @@ private fun ControlSectionContent(
                                         )
                                     }
                                 },
+                                supportingText = {
+                                    Text(
+                                        when (uiState.config.aiProvider) {
+                                            "gemini_api" -> "Kalit olish: aistudio.google.com/apikey (bepul kvota tugasa Groq ni tanlang)"
+                                            "groq" -> "Bepul va kunlik limiti katta: console.groq.com/keys"
+                                            "openai" -> "Kalit olish: platform.openai.com/api-keys"
+                                            else -> "Kalit olish: openrouter.ai/keys"
+                                        }
+                                    )
+                                },
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .testTag("telegram_ai_api_key_input"),
@@ -789,7 +799,15 @@ private fun ControlSectionContent(
                                 value = aiModelDraft,
                                 onValueChange = onAiModelChange,
                                 label = { Text("Model nomi") },
-                                placeholder = { Text("gpt-4o-mini") },
+                                placeholder = {
+                                    Text(
+                                        when (uiState.config.aiProvider) {
+                                            "gemini_api" -> "gemini-3.5-flash-lite"
+                                            "groq" -> "llama-3.3-70b-versatile"
+                                            else -> "gpt-4o-mini"
+                                        }
+                                    )
+                                },
                                 singleLine = true,
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -800,7 +818,15 @@ private fun ControlSectionContent(
                                 value = aiBaseUrlDraft,
                                 onValueChange = onAiBaseUrlChange,
                                 label = { Text("API Base URL") },
-                                placeholder = { Text("https://api.openai.com/v1") },
+                                placeholder = {
+                                    Text(
+                                        when (uiState.config.aiProvider) {
+                                            "gemini_api" -> "https://generativelanguage.googleapis.com/v1beta"
+                                            "groq" -> "https://api.groq.com/openai/v1"
+                                            else -> "https://api.openai.com/v1"
+                                        }
+                                    )
+                                },
                                 singleLine = true,
                                 modifier = Modifier
                                     .fillMaxWidth()
