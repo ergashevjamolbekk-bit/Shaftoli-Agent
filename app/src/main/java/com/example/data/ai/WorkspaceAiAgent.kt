@@ -3,6 +3,7 @@ package com.example.data.ai
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.Log
+import com.example.core.forceRefreshAppCheckToken
 import com.example.model.ChatMessage
 import com.example.model.DriveFileItem
 import com.example.model.GmailMessageItem
@@ -10,11 +11,13 @@ import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.Content
+import com.google.firebase.ai.type.GenerateContentResponse
 import com.google.firebase.ai.type.QuotaExceededException
 import com.google.firebase.ai.type.RequestTimeoutException
 import com.google.firebase.ai.type.Schema
 import com.google.firebase.ai.type.ServerException
 import com.google.firebase.ai.type.ThinkingLevel
+import com.google.firebase.ai.type.Tool
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
 import com.google.firebase.ai.type.thinkingConfig
@@ -104,20 +107,31 @@ class WorkspaceAiAgent {
         )
     )
 
-    private fun buildSystemInstruction(languageCode: String) = content {
+    private fun buildSystemInstruction(
+        languageCode: String,
+        enableGoogleSearch: Boolean = false,
+    ) = content {
         text(
-            """
-            You are Shaftoli Agent, a smart, helpful personal AI assistant integrated with the user's Google Workspace (Gmail, Google Drive, Google Calendar, Google Contacts) and live Weather.
-            - Respond primarily in ${languageDisplayName(languageCode)} unless the user explicitly writes in or requests another language.
-            - Be concise, well-structured, accurate, and friendly. Use bullet points and clear headings when summarizing emails, daily plans, contacts, or explaining complex topics.
-            - Never invent emails, files, folders, contacts, calendar events, or weather figures. Only cite facts provided in the tool context or attached files.
-            - When Google Drive files or folders are provided in tool context for delivery to chat, interactive cards with "Ulashish", "Tahlil qilish", and "Yuklash" (and "Ochish" for folders) buttons are displayed directly inside your chat bubble. Acknowledge the matched items clearly and invite the user to open, share, analyze, or download them from the card below.
-            - When explaining any educational, technical, or business topic, break it down step-by-step with clear real-world examples.
-            """.trimIndent()
+            buildString {
+                appendLine("You are Shaftoli Agent, a smart, helpful personal AI assistant integrated with the user's Google Workspace (Gmail, Google Drive, Google Calendar, Google Contacts) and live Weather.")
+                appendLine("- Respond primarily in ${languageDisplayName(languageCode)} unless the user explicitly writes in or requests another language.")
+                appendLine("- Be concise, well-structured, accurate, and friendly. Use bullet points and clear headings when summarizing emails, daily plans, contacts, or explaining complex topics.")
+                appendLine("- Never invent personal emails, files, folders, contacts, calendar events, or weather figures. Only cite personal data provided in the tool context or attached files.")
+                if (enableGoogleSearch) {
+                    appendLine("- Google Search grounding is ENABLED. Whenever the user asks about real-world facts, universities, admission/passing scores (kirish ballari), departments, prices, news, rules, or current events, USE Google Search to find accurate, up-to-date facts and numbers.")
+                }
+                appendLine("- When Google Drive files or folders are provided in tool context for delivery to chat, interactive cards with \"Ulashish\", \"Tahlil qilish\", and \"Yuklash\" (and \"Ochish\" for folders) buttons are displayed directly inside your chat bubble. Acknowledge the matched items clearly and invite the user to open, share, analyze, or download them from the card below.")
+                append("- When explaining any educational, technical, or business topic, break it down step-by-step with clear real-world examples.")
+            }
         )
     }
 
-    private fun createChatModel(modelName: String, level: ThinkingLevel, languageCode: String): GenerativeModel =
+    private fun createChatModel(
+        modelName: String,
+        level: ThinkingLevel,
+        languageCode: String,
+        enableGoogleSearch: Boolean = false,
+    ): GenerativeModel =
         Firebase.ai.generativeModel(
             modelName = modelName,
             generationConfig = generationConfig {
@@ -125,7 +139,8 @@ class WorkspaceAiAgent {
                     thinkingLevel = level
                 }
             },
-            systemInstruction = buildSystemInstruction(languageCode),
+            tools = if (enableGoogleSearch) listOf(Tool.googleSearch()) else null,
+            systemInstruction = buildSystemInstruction(languageCode, enableGoogleSearch),
         )
 
     private val driveRankSchema = Schema.obj(
@@ -196,11 +211,51 @@ class WorkspaceAiAgent {
         else -> "Uzbek"
     }
 
+    private fun isAppCheckFailure(e: Exception): Boolean {
+        val msg = e.message.orEmpty().lowercase()
+        return "app check" in msg || "appcheck" in msg
+    }
+
+    private fun wrapAppCheckErrorIfNeeded(e: Exception): Exception {
+        if (!isAppCheckFailure(e)) return e
+        return IllegalStateException(
+            "Firebase App Check tokeni yaroqsiz. Telefonning tizim vaqti va internetini tekshiring yoki TG Bot → AI Modeli bo'limida 'Gemini API (Kalit + Qidiruv)' rejimini tanlang.",
+            e,
+        )
+    }
+
+    private fun collectGroundingSources(
+        response: GenerateContentResponse,
+        sources: LinkedHashMap<String, String>,
+    ) {
+        val metadata = response.candidates.firstOrNull()?.groundingMetadata ?: return
+        metadata.groundingChunks.forEach { chunk ->
+            val web = chunk.web ?: return@forEach
+            val uri = web.uri?.trim().orEmpty()
+            if (uri.startsWith("http")) {
+                val title = web.title?.trim().orEmpty()
+                    .ifBlank { web.domain?.trim().orEmpty() }
+                    .ifBlank { uri.removePrefix("https://").removePrefix("http://").substringBefore("/") }
+                sources.putIfAbsent(uri, title)
+            }
+        }
+    }
+
+    private fun formatGroundingFooter(sources: LinkedHashMap<String, String>, limit: Int = 4): String {
+        if (sources.isEmpty()) return ""
+        return buildString {
+            append("\n\n🔎 Manbalar:")
+            sources.entries.take(limit).forEach { (uri, title) ->
+                append("\n• $title — $uri")
+            }
+        }
+    }
+
     private fun isTransientAiFailure(e: Exception): Boolean {
         if (e is RequestTimeoutException || e is QuotaExceededException) return true
         if (e is ServerException) {
             val msg = e.message.orEmpty().lowercase()
-            if ("app check" in msg || NON_TRANSIENT_HTTP_REGEX.containsMatchIn(msg)) return false
+            if ("app check" in msg || "appcheck" in msg || NON_TRANSIENT_HTTP_REGEX.containsMatchIn(msg)) return false
             return TRANSIENT_HTTP_REGEX.containsMatchIn(msg) ||
                 TRANSIENT_PHRASES.any { it in msg }
         }
@@ -212,18 +267,33 @@ class WorkspaceAiAgent {
         fallback: GenerativeModel,
         block: suspend (GenerativeModel) -> T,
     ): T {
-        try {
-            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary) }
-        } catch (e: TimeoutCancellationException) {
-            currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Primary model timed out; falling back", e)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            if (!isTransientAiFailure(e)) throw e
-            Log.w(TAG, "Primary model hit transient error; falling back", e)
+        var refreshedAppCheck = false
+        while (true) {
+            try {
+                return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary) }
+            } catch (e: TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
+                Log.w(TAG, "Primary model timed out; falling back", e)
+                break
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (isAppCheckFailure(e) && !refreshedAppCheck) {
+                    refreshedAppCheck = true
+                    Log.w(TAG, "App Check failed on primary model; attempting single token refresh", e)
+                    if (forceRefreshAppCheckToken()) continue
+                }
+                if (isAppCheckFailure(e)) throw wrapAppCheckErrorIfNeeded(e)
+                if (!isTransientAiFailure(e)) throw e
+                Log.w(TAG, "Primary model hit transient error; falling back", e)
+                break
+            }
         }
-        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
+        return try {
+            withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
+        } catch (e: Exception) {
+            throw wrapAppCheckErrorIfNeeded(e)
+        }
     }
 
     suspend fun planTools(userPrompt: String, defaultCity: String): AgentToolPlan {
@@ -403,8 +473,9 @@ class WorkspaceAiAgent {
         toolContext: String?,
         languageCode: String,
     ): Flow<String> = flow {
-        val primary = createChatModel(PRIMARY_MODEL, ThinkingLevel.LOW, languageCode)
-        val fallback = createChatModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL, languageCode)
+        val useGoogleSearch = toolContext.isNullOrBlank()
+        val primary = createChatModel(PRIMARY_MODEL, ThinkingLevel.LOW, languageCode, enableGoogleSearch = useGoogleSearch)
+        val fallback = createChatModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL, languageCode, enableGoogleSearch = useGoogleSearch)
 
         val recentHistory = history.takeLast(8).map { msg ->
             content(if (msg.role == "model") "model" else "user") {
@@ -423,10 +494,13 @@ class WorkspaceAiAgent {
         }
 
         val accumulated = StringBuilder()
+        val sources = LinkedHashMap<String, String>()
         runWithFallback(primary, fallback) { model ->
             accumulated.clear()
+            sources.clear()
             val chat = model.startChat(history = recentHistory)
             chat.sendMessageStream(combinedPrompt).collect { chunk ->
+                collectGroundingSources(chunk, sources)
                 val delta = chunk.text
                 if (!delta.isNullOrEmpty()) {
                     accumulated.append(delta)
@@ -436,6 +510,11 @@ class WorkspaceAiAgent {
         }
         if (accumulated.isBlank()) {
             throw IllegalStateException("AI model bo'sh javob qaytardi.")
+        }
+        val footer = formatGroundingFooter(sources)
+        if (footer.isNotBlank() && "http" !in accumulated.toString()) {
+            accumulated.append(footer)
+            emit(accumulated.toString())
         }
     }
 
@@ -600,15 +679,17 @@ class WorkspaceAiAgent {
         modelName: String,
         level: ThinkingLevel,
         systemPrompt: String,
+        enableGoogleSearch: Boolean = false,
     ): GenerativeModel = Firebase.ai.generativeModel(
         modelName = modelName,
         generationConfig = generationConfig {
             temperature = 0.7f
-            maxOutputTokens = 1200
+            maxOutputTokens = 1600
             thinkingConfig = thinkingConfig {
                 thinkingLevel = level
             }
         },
+        tools = if (enableGoogleSearch) listOf(Tool.googleSearch()) else null,
         systemInstruction = content { text(systemPrompt) },
     )
 
@@ -621,51 +702,83 @@ class WorkspaceAiAgent {
         onAccumulatedText: suspend (String) -> Unit,
     ): String {
         val sb = StringBuilder()
-        var emittedAny = false
-        try {
-            coroutineScope {
-                val streamJob = launch {
-                    val chat = primary.startChat(history = historyContents)
-                    chat.sendMessageStream(promptContent).collect { chunk ->
-                        val delta = chunk.text
-                        if (!delta.isNullOrEmpty()) {
-                            emittedAny = true
-                            sb.append(delta)
-                            onAccumulatedText(sb.toString())
+        val sources = LinkedHashMap<String, String>()
+        var refreshedAppCheck = false
+        while (true) {
+            sb.clear()
+            sources.clear()
+            var emittedAny = false
+            try {
+                coroutineScope {
+                    val streamJob = launch {
+                        val chat = primary.startChat(history = historyContents)
+                        chat.sendMessageStream(promptContent).collect { chunk ->
+                            collectGroundingSources(chunk, sources)
+                            val delta = chunk.text
+                            if (!delta.isNullOrEmpty()) {
+                                emittedAny = true
+                                sb.append(delta)
+                                onAccumulatedText(sb.toString())
+                            }
                         }
                     }
-                }
-                val watchdogJob = launch {
-                    delay(firstTokenTimeoutMs)
-                    if (!emittedAny && streamJob.isActive) {
-                        streamJob.cancel(CancellationException("TTFT_TIMEOUT"))
+                    val watchdogJob = launch {
+                        delay(firstTokenTimeoutMs)
+                        if (!emittedAny && streamJob.isActive) {
+                            streamJob.cancel(CancellationException("TTFT_TIMEOUT"))
+                        }
                     }
+                    streamJob.join()
+                    watchdogJob.cancel()
                 }
-                streamJob.join()
-                watchdogJob.cancel()
+                if (sb.isNotBlank()) {
+                    val footer = formatGroundingFooter(sources)
+                    if (footer.isNotBlank() && "http" !in sb.toString()) {
+                        sb.append(footer)
+                        onAccumulatedText(sb.toString())
+                    }
+                    return sb.toString().trim()
+                }
+                break
+            } catch (e: CancellationException) {
+                if (!currentCoroutineContext().isActive) throw e
+                Log.w(TAG, "Primary Telegram stream cancelled cleanly; switching to fallback")
+                break
+            } catch (e: Exception) {
+                if (isAppCheckFailure(e) && !refreshedAppCheck) {
+                    refreshedAppCheck = true
+                    Log.w(TAG, "Telegram stream App Check failed; attempting single token refresh", e)
+                    if (forceRefreshAppCheckToken()) continue
+                }
+                if (isAppCheckFailure(e)) throw wrapAppCheckErrorIfNeeded(e)
+                if (!isTransientAiFailure(e)) throw e
+                Log.w(TAG, "Primary Telegram stream transient error (${e.message}); switching to fallback")
+                break
             }
-            if (sb.isNotBlank()) {
-                return sb.toString().trim()
-            }
-        } catch (e: CancellationException) {
-            if (!currentCoroutineContext().isActive) throw e
-            Log.w(TAG, "Primary Telegram stream cancelled cleanly; switching to fallback")
-        } catch (e: Exception) {
-            if (!isTransientAiFailure(e)) throw e
-            Log.w(TAG, "Primary Telegram stream transient error (${e.message}); switching to fallback")
         }
 
         currentCoroutineContext().ensureActive()
         sb.clear()
-        withTimeout(FALLBACK_TIMEOUT_MS) {
-            val chat = fallback.startChat(history = historyContents)
-            chat.sendMessageStream(promptContent).collect { chunk ->
-                val delta = chunk.text
-                if (!delta.isNullOrEmpty()) {
-                    sb.append(delta)
-                    onAccumulatedText(sb.toString())
+        sources.clear()
+        try {
+            withTimeout(FALLBACK_TIMEOUT_MS) {
+                val chat = fallback.startChat(history = historyContents)
+                chat.sendMessageStream(promptContent).collect { chunk ->
+                    collectGroundingSources(chunk, sources)
+                    val delta = chunk.text
+                    if (!delta.isNullOrEmpty()) {
+                        sb.append(delta)
+                        onAccumulatedText(sb.toString())
+                    }
                 }
             }
+        } catch (e: Exception) {
+            throw wrapAppCheckErrorIfNeeded(e)
+        }
+        val footer = formatGroundingFooter(sources)
+        if (footer.isNotBlank() && sb.isNotBlank() && "http" !in sb.toString()) {
+            sb.append(footer)
+            onAccumulatedText(sb.toString())
         }
         return sb.toString().trim()
     }
@@ -694,15 +807,16 @@ class WorkspaceAiAgent {
                 
                 Rules:
                 - Reply in the exact same language as the user's message (default ${languageDisplayName(languageCode)}; fluent in Uzbek Latin/Cyrillic, Russian, English).
-                - Keep answers accurate, helpful, natural, and concise — never invent facts you don't know.
+                - You have live Google Search enabled. Whenever a user asks about current information, universities, admission scores (kirish ballari), departments, prices, news, or real-world facts, search Google first and answer accurately with concrete details.
+                - Keep answers accurate, helpful, natural, and well-structured — never invent facts you don't know.
                 - Use clean plain-text formatting for Telegram (simple `•` bullets and short paragraphs).
                 """.trimIndent()
             )
         }
 
-        // Flash-Lite + MINIMAL thinking gives sub-second TTFT and higher free quota; fails over to 3.8 Flash if transient error.
-        val fastPrimary = createTelegramModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL, sysPrompt)
-        val flashFallback = createTelegramModel(FLASH_MODEL, ThinkingLevel.LOW, sysPrompt)
+        // Flash-Lite + MINIMAL thinking + Google Search grounding gives fast answers with real web data.
+        val fastPrimary = createTelegramModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL, sysPrompt, enableGoogleSearch = true)
+        val flashFallback = createTelegramModel(FLASH_MODEL, ThinkingLevel.LOW, sysPrompt, enableGoogleSearch = true)
 
         val historyContents = chatHistory.takeLast(20).map { (role, text) ->
             content(if (role == "model") "model" else "user") {
@@ -718,7 +832,7 @@ class WorkspaceAiAgent {
             fallback = flashFallback,
             historyContents = historyContents,
             promptContent = promptContent,
-            firstTokenTimeoutMs = 5_000L,
+            firstTokenTimeoutMs = 12_000L,
             onAccumulatedText = { partial -> send(partial) },
         )
         if (finalReply.isBlank()) {

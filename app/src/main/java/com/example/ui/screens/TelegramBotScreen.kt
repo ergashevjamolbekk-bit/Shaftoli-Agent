@@ -291,6 +291,7 @@ fun TelegramBotScreen(
                     onAiModelChange = { aiModelDraft = it },
                     onSelectAiProvider = { provider ->
                         val (defaultUrl, defaultModel) = when (provider) {
+                            "gemini_api" -> "https://generativelanguage.googleapis.com/v1beta" to "gemini-3.5-flash-lite"
                             "openai" -> "https://api.openai.com/v1" to "gpt-4o-mini"
                             "groq" -> "https://api.groq.com/openai/v1" to "llama-3.3-70b-versatile"
                             "openrouter" -> "https://openrouter.ai/api/v1" to "openai/gpt-4o-mini"
@@ -721,7 +722,8 @@ private fun ControlSectionContent(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         val providers = listOf(
-                            "gemini" to "Gemini Flash-Lite (Tez)",
+                            "gemini" to "Gemini + Qidiruv (Bepul)",
+                            "gemini_api" to "Gemini API (Kalit + Qidiruv)",
                             "openai" to "ChatGPT (OpenAI)",
                             "groq" to "Groq (Eng tez)",
                             "openrouter" to "OpenRouter",
@@ -746,6 +748,7 @@ private fun ControlSectionContent(
                                 label = {
                                     Text(
                                         when (uiState.config.aiProvider) {
+                                            "gemini_api" -> "Google AI Studio Key (AIza...)"
                                             "openai" -> "OpenAI API Key (sk-...)"
                                             "groq" -> "Groq API Key (gsk_...)"
                                             else -> "OpenRouter API Key (sk-or-...)"

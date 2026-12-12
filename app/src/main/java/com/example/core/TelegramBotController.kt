@@ -43,7 +43,7 @@ data class TelegramBotConfig(
     val botUsername: String = "",
     val canReadAllGroupMessages: Boolean = false,
     val canConnectToBusiness: Boolean = false,
-    val aiProvider: String = "gemini", // "gemini", "openai", "groq", "openrouter"
+    val aiProvider: String = "gemini", // "gemini", "gemini_api", "openai", "groq", "openrouter"
     val aiApiKey: String = "",
     val aiBaseUrl: String = "https://api.openai.com/v1",
     val aiModel: String = "gpt-4o-mini",
@@ -161,7 +161,7 @@ object TelegramBotController {
     }
 
     private fun normalizeProvider(raw: String?): String = when (raw) {
-        "openai", "groq", "openrouter", "gemini" -> raw
+        "openai", "groq", "openrouter", "gemini", "gemini_api" -> raw
         else -> "gemini"
     }
 
@@ -291,7 +291,8 @@ object TelegramBotController {
         val cfg = _uiState.value.config
         val (baseUrl, model) = when (cfg.aiProvider) {
             "openai", "groq", "openrouter" -> cfg.aiBaseUrl to cfg.aiModel
-            else -> "https://generativelanguage.googleapis.com/v1beta/openai/" to "gemini-2.5-flash-lite"
+            "gemini_api" -> "https://generativelanguage.googleapis.com/v1beta/openai/" to cfg.aiModel.ifBlank { "gemini-3.5-flash-lite" }
+            else -> "https://generativelanguage.googleapis.com/v1beta/openai/" to "gemini-3.5-flash-lite"
         }
         val safeUrl = cfg.cloudServerUrl.trim().trimEnd('/')
         val cleanPersona = cfg.personaPrompt.replace("\n", " ").trim()
@@ -415,7 +416,7 @@ object TelegramBotController {
             return Result.failure(IllegalArgumentException(msg))
         }
         if (cfg.aiProvider != "gemini" && !isUsableAiKey(cfg.aiApiKey)) {
-            val msg = "Tanlangan AI (${cfg.aiProvider.uppercase()}) uchun API kalit kiriting yoki 'Gemini Flash-Lite' ni tanlang."
+            val msg = "Tanlangan AI (${cfg.aiProvider.uppercase()}) uchun API kalit kiriting yoki 'Gemini + Qidiruv (Bepul)' ni tanlang."
             _uiState.update { it.copy(lastError = msg) }
             return Result.failure(IllegalArgumentException(msg))
         }
@@ -615,6 +616,28 @@ object TelegramBotController {
         snapshotHistory: List<Pair<String, String>>,
         imgBytes: ByteArray?,
     ): Flow<String> {
+        if (cfg.aiProvider == "gemini_api" && isUsableAiKey(cfg.aiApiKey)) {
+            val sysPrompt = buildString {
+                if (cfg.personaPrompt.isNotBlank()) appendLine(cfg.personaPrompt.trim())
+                if (item.isGroupChat) {
+                    appendLine("Telegram guruhi: '${item.chatTitle}'. Foydalanuvchi: '${item.senderName}'.")
+                } else {
+                    appendLine("Foydalanuvchi: '${item.senderName}'.")
+                }
+                appendLine("Sizda jonli Google Qidiruv (google_search) mavjud. Aniq faktlar, universitetlar, kirish ballari, narxlar yoki yangiliklar so'ralganda Google Qidiruvdan foydalanib, foydalanuvchi tilida aniq javob bering.")
+            }
+            return openAiClient.streamGeminiNativeWithSearch(
+                apiKey = cfg.aiApiKey,
+                baseUrl = cfg.aiBaseUrl,
+                model = cfg.aiModel,
+                systemPrompt = sysPrompt,
+                chatHistory = snapshotHistory,
+                userText = item.text,
+                imageBytes = imgBytes,
+                imageMimeType = item.photoMimeType,
+            )
+        }
+
         if (cfg.aiProvider != "gemini" && isUsableAiKey(cfg.aiApiKey)) {
             val sysPrompt = buildString {
                 if (cfg.personaPrompt.isNotBlank()) appendLine(cfg.personaPrompt.trim())
