@@ -16,16 +16,21 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import html as html_lib
 import json
 import logging
 import os
+import re
 import signal
 import sys
 import time
 from collections import defaultdict, deque
+from datetime import date
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, quote_plus, unquote, urlparse
 
+import aiohttp
 from aiohttp import web
 from dotenv import load_dotenv
 from openai import AsyncOpenAI
@@ -63,8 +68,9 @@ SYSTEM_PROMPT = os.getenv(
 REPLY_MODE = os.getenv("REPLY_MODE", "all").strip().lower()  # all | private_only | group_only | business_only
 GROUP_REPLY_ALL = os.getenv("GROUP_REPLY_ALL", "true").strip().lower() in ("1", "true", "yes")
 MAX_HISTORY_MESSAGES = int(os.getenv("MAX_HISTORY_MESSAGES", "20"))
-MAX_TOKENS = int(os.getenv("MAX_TOKENS", "900"))
-TEMPERATURE = float(os.getenv("TEMPERATURE", "0.6"))
+MAX_TOKENS = int(os.getenv("MAX_TOKENS", "1500"))
+TEMPERATURE = float(os.getenv("TEMPERATURE", "0.25"))
+ENABLE_WEB_SEARCH = os.getenv("ENABLE_WEB_SEARCH", "true").strip().lower() in ("1", "true", "yes")
 HISTORY_FILE = Path(os.getenv("HISTORY_FILE", "data/history.json"))
 
 # Bulutli server parametrlari
@@ -238,6 +244,142 @@ async def edit_reply(
     await context.bot.edit_message_text(**kwargs)
 
 
+GREETING_ONLY_RE = re.compile(
+    r"^(salom|assalomu\s+alaykum|va\s+alaykum\s+assalom|qalaysiz|qandaysiz|yaxshimisiz|"
+    r"rahmat|raxmat|ok|xo'p|xop|tushundim|ha|yo'q|yoq|hello|hi|hey|thanks|"
+    r"привет|здравствуйте|спасибо|ок)[!?. \t]*$",
+    re.IGNORECASE,
+)
+FACTUAL_CUE_WORDS = (
+    "nechta", "qancha", "qanday", "qaysi", "qachon", "qayerda", "kim", "nima",
+    "ball", "ballar", "kirish", "kvota", "yo'nalish", "yonalish", "universitet",
+    "institut", "narx", "kurs", "dollar", "valyuta", "ob-havo", "harorat",
+    "yangilik", "qonun", "modda", "qaror", "statistika", "manzil", "telefon",
+    "сколько", "какой", "какие", "когда", "где", "университет", "балл",
+    "what", "how many", "which", "score", "admission", "university", "price",
+)
+
+
+def needs_web_search(prompt: str) -> bool:
+    clean = prompt.strip()
+    if len(clean) < 6 or GREETING_ONLY_RE.match(clean):
+        return False
+    if "?" in clean:
+        return True
+    lower = clean.lower()
+    if any(cue in lower for cue in FACTUAL_CUE_WORDS):
+        return True
+    return len(clean.split()) >= 4
+
+
+def _strip_html(raw: str) -> str:
+    text = re.sub(r"<[^>]+>", " ", raw)
+    return re.sub(r"\s+", " ", html_lib.unescape(text)).strip()
+
+
+async def _fetch_ddg_results(session: aiohttp.ClientSession, query: str, limit: int = 5) -> list[dict[str, str]]:
+    url = f"https://html.duckduckgo.com/html/?q={quote_plus(query)}"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Accept-Language": "uz-UZ,uz;q=0.9,ru;q=0.8,en;q=0.7",
+    }
+    try:
+        async with session.get(url, headers=headers) as resp:
+            if resp.status != 200:
+                return []
+            html = await resp.text()
+    except Exception:
+        return []
+
+    anchors = re.findall(
+        r'<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>(.*?)</a>',
+        html,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    snippets = re.findall(
+        r'class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</(?:a|div|span)>',
+        html,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    out: list[dict[str, str]] = []
+    for idx, (raw_href, raw_title) in enumerate(anchors):
+        if len(out) >= limit:
+            break
+        href = html_lib.unescape(raw_href)
+        parsed = urlparse(href)
+        qs = parse_qs(parsed.query)
+        resolved = unquote(qs["uddg"][0]) if "uddg" in qs and qs["uddg"] else href
+        if resolved.startswith("//"):
+            resolved = f"https:{resolved}"
+        if not resolved.startswith(("http://", "https://")):
+            continue
+        title = _strip_html(raw_title)
+        if not title:
+            continue
+        snippet = _strip_html(snippets[idx]) if idx < len(snippets) else ""
+        out.append({"title": title, "snippet": snippet, "url": resolved})
+    return out
+
+
+async def _fetch_wiki_results(
+    session: aiohttp.ClientSession, lang: str, query: str, limit: int = 2
+) -> list[dict[str, str]]:
+    url = (
+        f"https://{lang}.wikipedia.org/w/api.php?action=query&list=search"
+        f"&srsearch={quote_plus(query)}&srlimit={limit}&utf8=1&format=json"
+    )
+    try:
+        async with session.get(url, headers={"User-Agent": "ShaftoliCloudBot/1.0"}) as resp:
+            if resp.status != 200:
+                return []
+            payload = await resp.json()
+    except Exception:
+        return []
+    items = payload.get("query", {}).get("search", []) or []
+    out: list[dict[str, str]] = []
+    for entry in items:
+        title = str(entry.get("title", "")).strip()
+        if not title:
+            continue
+        snippet = _strip_html(str(entry.get("snippet", "")))
+        slug = quote_plus(title.replace(" ", "_"))
+        out.append(
+            {
+                "title": f"{title} (Wikipedia)",
+                "snippet": snippet,
+                "url": f"https://{lang}.wikipedia.org/wiki/{slug}",
+            }
+        )
+    return out
+
+
+async def fetch_live_web_results(query: str, max_results: int = 5) -> list[dict[str, str]]:
+    clean = query.strip()[:240]
+    if not clean:
+        return []
+    timeout = aiohttp.ClientTimeout(total=4.8)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        ddg, uz_wiki, en_wiki = await asyncio.gather(
+            _fetch_ddg_results(session, clean, max_results),
+            _fetch_wiki_results(session, "uz", clean, 2),
+            _fetch_wiki_results(session, "en", clean, 2),
+            return_exceptions=True,
+        )
+    merged: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for batch in (ddg, uz_wiki, en_wiki):
+        if not isinstance(batch, list):
+            continue
+        for item in batch:
+            norm = item["url"].rstrip("/")
+            if norm and norm not in seen:
+                seen.add(norm)
+                merged.append(item)
+            if len(merged) >= max_results:
+                return merged
+    return merged
+
+
 async def stream_ai_answer(
     chat_key: str,
     user_text: str,
@@ -246,8 +388,19 @@ async def stream_ai_answer(
     source_message: Message,
 ) -> str:
     """AI dan SSE streaming orqali javob oladi va Telegramda jonli yangilaydi."""
-    messages: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT}]
+    today_iso = date.today().isoformat()
+    system_content = (
+        f"{SYSTEM_PROMPT}\n"
+        f"Bugungi sana: {today_iso}. "
+        "QAT'IY QOIDA: Aniq raqamlar, kirish ballari, yo'nalishlar soni, narxlar yoki sanalarni "
+        "hech qachon taxmin qilmang va o'ylab topmang. Agar aniq ma'lumot qidiruv natijasida topilmasa, buni ochiq ayting."
+    )
+    messages: list[dict[str, Any]] = [{"role": "system", "content": system_content}]
     messages.extend(history.get(chat_key))
+
+    search_results: list[dict[str, str]] = []
+    if not image_b64 and ENABLE_WEB_SEARCH and needs_web_search(user_text):
+        search_results = await fetch_live_web_results(user_text)
 
     if image_b64:
         messages.append(
@@ -262,6 +415,19 @@ async def stream_ai_answer(
                 ],
             }
         )
+    elif search_results:
+        search_lines = [f"=== JONLI INTERNET QIDIRUV NATIJALARI (Sana: {today_iso}) ==="]
+        for idx, item in enumerate(search_results, start=1):
+            search_lines.append(f"{idx}. {item['title']}")
+            if item["snippet"]:
+                search_lines.append(f"   Mazmuni: {item['snippet']}")
+            search_lines.append(f"   Manba URL: {item['url']}")
+        search_lines.append("=== QIDIRUV NATIJALARI TUGADI ===")
+        search_lines.append(
+            "Faqat yuqoridagi ishonchli natijalarga tayaning; topilmagan raqam yoki ballni taxmin qilmang.\n"
+            f"Foydalanuvchi savoli: {user_text}"
+        )
+        messages.append({"role": "user", "content": "\n".join(search_lines)})
     else:
         messages.append({"role": "user", "content": user_text})
 
@@ -315,6 +481,11 @@ async def stream_ai_answer(
         accumulated.strip()
         or "Kechirasiz, javob shakllantira olmadim. Savolni boshqacha yozib ko'ring."
     )
+    if search_results and "http" not in final_text:
+        footer_lines = ["\n\n🔎 Manbalar:"]
+        for item in search_results[:4]:
+            footer_lines.append(f"• {item['title']} — {item['url']}")
+        final_text += "\n".join(footer_lines)
 
     if sent_msg is None:
         for part in split_message(final_text):

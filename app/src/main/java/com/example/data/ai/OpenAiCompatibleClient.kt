@@ -27,6 +27,7 @@ class OpenAiCompatibleClient(
         .readTimeout(60, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
         .build(),
+    private val webSearchClient: WebSearchGroundingClient = WebSearchGroundingClient(),
 ) {
     fun streamChatCompletion(
         apiKey: String,
@@ -37,8 +38,9 @@ class OpenAiCompatibleClient(
         userText: String,
         imageBytes: ByteArray? = null,
         imageMimeType: String? = null,
-        temperature: Double = 0.7,
-        maxTokens: Int = 1000,
+        temperature: Double = 0.25,
+        maxTokens: Int = 1600,
+        enableWebSearch: Boolean = true,
     ): Flow<String> = channelFlow {
         val cleanKey = apiKey.trim()
         require(cleanKey.isNotBlank() && !cleanKey.startsWith("REPLACE")) {
@@ -46,6 +48,17 @@ class OpenAiCompatibleClient(
         }
         val cleanBase = baseUrl.trim().trimEnd('/').ifBlank { "https://api.openai.com/v1" }
         val cleanModel = model.trim().ifBlank { "gpt-4o-mini" }
+
+        val searchReport = if (imageBytes == null && enableWebSearch && webSearchClient.needsWebSearch(userText)) {
+            webSearchClient.searchWeb(userText)
+        } else {
+            WebSearchReport(userText, emptyList())
+        }
+        val groundedUserText = if (searchReport.isNotEmpty) {
+            "${webSearchClient.formatPromptContext(searchReport)}\n\nFoydalanuvchi savoli: ${userText.take(3000)}"
+        } else {
+            userText.take(3500)
+        }
 
         val messagesJson = JSONArray().apply {
             if (systemPrompt.isNotBlank()) {
@@ -97,7 +110,7 @@ class OpenAiCompatibleClient(
                 put(
                     JSONObject().apply {
                         put("role", "user")
-                        put("content", userText.take(3500))
+                        put("content", groundedUserText)
                     }
                 )
             }
@@ -155,6 +168,10 @@ class OpenAiCompatibleClient(
                 if (accumulated.isBlank()) {
                     throw IOException("AI model bo'sh javob qaytardi.")
                 }
+                if (searchReport.isNotEmpty && "http" !in accumulated.toString()) {
+                    accumulated.append(webSearchClient.formatSourcesFooter(searchReport))
+                    send(accumulated.toString())
+                }
             }
         }
     }
@@ -172,8 +189,8 @@ class OpenAiCompatibleClient(
         userText: String,
         imageBytes: ByteArray? = null,
         imageMimeType: String? = null,
-        temperature: Double = 0.7,
-        maxTokens: Int = 1600,
+        temperature: Double = 0.25,
+        maxTokens: Int = 2000,
     ): Flow<String> = channelFlow {
         val cleanKey = apiKey.trim()
         require(cleanKey.isNotBlank() && !cleanKey.startsWith("REPLACE")) {
@@ -243,8 +260,30 @@ class OpenAiCompatibleClient(
         withContext(Dispatchers.IO) {
             var lastFailure: IOException? = null
             var succeeded = false
+            var fallbackWebReport: WebSearchReport? = null
 
             for ((targetModel, useSearch) in attemptPlan) {
+                if (!useSearch && imageBytes == null && fallbackWebReport == null && webSearchClient.needsWebSearch(userText)) {
+                    fallbackWebReport = webSearchClient.searchWeb(userText)
+                }
+                val activeContentsJson = if (!useSearch && fallbackWebReport?.isNotEmpty == true) {
+                    val cloned = JSONArray(contentsJson.toString())
+                    val lastIdx = cloned.length() - 1
+                    if (lastIdx >= 0) {
+                        val lastUserObj = cloned.getJSONObject(lastIdx)
+                        val parts = lastUserObj.getJSONArray("parts")
+                        if (parts.length() > 0) {
+                            parts.getJSONObject(0).put(
+                                "text",
+                                "${webSearchClient.formatPromptContext(fallbackWebReport)}\n\nFoydalanuvchi savoli: ${userText.take(3000)}",
+                            )
+                        }
+                    }
+                    cloned
+                } else {
+                    contentsJson
+                }
+
                 val payload = JSONObject().apply {
                     if (systemPrompt.isNotBlank()) {
                         put(
@@ -259,7 +298,7 @@ class OpenAiCompatibleClient(
                             }
                         )
                     }
-                    put("contents", contentsJson)
+                    put("contents", activeContentsJson)
                     if (useSearch) {
                         put(
                             "tools",
@@ -355,6 +394,9 @@ class OpenAiCompatibleClient(
                             sources.entries.take(4).forEach { (uri, title) ->
                                 accumulated.append("\n• $title — $uri")
                             }
+                            send(accumulated.toString())
+                        } else if (!useSearch && fallbackWebReport?.isNotEmpty == true && "http" !in accumulated.toString()) {
+                            accumulated.append(webSearchClient.formatSourcesFooter(fallbackWebReport))
                             send(accumulated.toString())
                         }
                         succeeded = true

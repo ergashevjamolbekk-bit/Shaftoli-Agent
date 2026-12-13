@@ -616,15 +616,19 @@ object TelegramBotController {
         snapshotHistory: List<Pair<String, String>>,
         imgBytes: ByteArray?,
     ): Flow<String> {
+        val todayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
         if (cfg.aiProvider == "gemini_api" && isUsableAiKey(cfg.aiApiKey)) {
             val sysPrompt = buildString {
                 if (cfg.personaPrompt.isNotBlank()) appendLine(cfg.personaPrompt.trim())
+                appendLine("Bugungi sana: $todayStr.")
                 if (item.isGroupChat) {
                     appendLine("Telegram guruhi: '${item.chatTitle}'. Foydalanuvchi: '${item.senderName}'.")
                 } else {
                     appendLine("Foydalanuvchi: '${item.senderName}'.")
                 }
-                appendLine("Sizda jonli Google Qidiruv (google_search) mavjud. Aniq faktlar, universitetlar, kirish ballari, narxlar yoki yangiliklar so'ralganda Google Qidiruvdan foydalanib, foydalanuvchi tilida aniq javob bering.")
+                appendLine(
+                    "Sizda jonli Google Qidiruv (google_search) mavjud. Aniq faktlar, universitet yo'nalishlari, kirish ballari, narxlar, qonunlar yoki yangiliklar so'ralganda Google Qidiruvdan foydalanib, faqat tasdiqlangan ma'lumotga asoslanib foydalanuvchi tilida aniq javob bering. Aniq raqam topilmasa, taxmin qilmang va o'ylab topmang."
+                )
             }
             return openAiClient.streamGeminiNativeWithSearch(
                 apiKey = cfg.aiApiKey,
@@ -641,12 +645,15 @@ object TelegramBotController {
         if (cfg.aiProvider != "gemini" && isUsableAiKey(cfg.aiApiKey)) {
             val sysPrompt = buildString {
                 if (cfg.personaPrompt.isNotBlank()) appendLine(cfg.personaPrompt.trim())
+                appendLine("Bugungi sana: $todayStr.")
                 if (item.isGroupChat) {
                     appendLine("Telegram guruhi: '${item.chatTitle}'. Foydalanuvchi: '${item.senderName}'.")
                 } else {
                     appendLine("Foydalanuvchi: '${item.senderName}'.")
                 }
-                appendLine("Foydalanuvchi qaysi tilda yozsa, o'sha tilda aniq, tez va chiroyli javob bering.")
+                appendLine(
+                    "Foydalanuvchi qaysi tilda yozsa, o'sha tilda aniq va rostgo'y javob bering. Agar xabarda jonli qidiruv natijalari berilgan bo'lsa, faqat o'sha tasdiqlangan fakt va raqamlarga tayaning; bilmagan aniq raqam, ball yoki sanani hech qachon taxmin qilib yozmang."
+                )
             }
             return openAiClient.streamChatCompletion(
                 apiKey = cfg.aiApiKey,

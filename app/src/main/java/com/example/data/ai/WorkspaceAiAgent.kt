@@ -35,6 +35,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.zip.ZipInputStream
 
 data class AgentToolPlan(
@@ -88,6 +91,11 @@ class WorkspaceAiAgent {
         )
     }
 
+    private val webSearchClient = WebSearchGroundingClient()
+
+    private fun currentIsoDate(): String =
+        SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+
     private val plannerSchema = Schema.obj(
         properties = mapOf(
             "needsContacts" to Schema.boolean(description = "True if user asks to find or look up contacts/phone/email."),
@@ -113,15 +121,17 @@ class WorkspaceAiAgent {
     ) = content {
         text(
             buildString {
-                appendLine("You are Shaftoli Agent, a smart, helpful personal AI assistant integrated with the user's Google Workspace (Gmail, Google Drive, Google Calendar, Google Contacts) and live Weather.")
+                appendLine("You are Shaftoli Agent, a smart, accurate personal AI assistant integrated with Google Workspace (Gmail, Google Drive, Google Calendar, Google Contacts) and live Weather.")
+                appendLine("- Today's date: ${currentIsoDate()}.")
                 appendLine("- Respond primarily in ${languageDisplayName(languageCode)} unless the user explicitly writes in or requests another language.")
-                appendLine("- Be concise, well-structured, accurate, and friendly. Use bullet points and clear headings when summarizing emails, daily plans, contacts, or explaining complex topics.")
-                appendLine("- Never invent personal emails, files, folders, contacts, calendar events, or weather figures. Only cite personal data provided in the tool context or attached files.")
+                appendLine("- Be concise, well-structured, factual, and honest. Use bullet points and clear headings.")
+                appendLine("- NEVER invent personal emails, files, folders, contacts, calendar events, or weather figures. Only cite personal data provided in tool context or attached files.")
+                appendLine("- NEVER guess or fabricate numbers, university department counts, admission passing scores (kirish ballari), prices, legal rules, dates, or statistics.")
                 if (enableGoogleSearch) {
-                    appendLine("- Google Search grounding is ENABLED. Whenever the user asks about real-world facts, universities, admission/passing scores (kirish ballari), departments, prices, news, rules, or current events, USE Google Search to find accurate, up-to-date facts and numbers.")
+                    appendLine("- Google Search grounding is ENABLED. Whenever the user asks about real-world facts, universities, admission/passing scores (kirish ballari), departments, prices, news, rules, or current events, ALWAYS run Google Search and rely strictly on verified results. If exact current-year scores or counts are missing from search results, explicitly state which year's data was found or what could not be verified rather than guessing.")
                 }
                 appendLine("- When Google Drive files or folders are provided in tool context for delivery to chat, interactive cards with \"Ulashish\", \"Tahlil qilish\", and \"Yuklash\" (and \"Ochish\" for folders) buttons are displayed directly inside your chat bubble. Acknowledge the matched items clearly and invite the user to open, share, analyze, or download them from the card below.")
-                append("- When explaining any educational, technical, or business topic, break it down step-by-step with clear real-world examples.")
+                append("- When explaining any educational, technical, or business topic, break it down step-by-step with verified examples.")
             }
         )
     }
@@ -135,6 +145,7 @@ class WorkspaceAiAgent {
         Firebase.ai.generativeModel(
             modelName = modelName,
             generationConfig = generationConfig {
+                temperature = 0.25f
                 thinkingConfig = thinkingConfig {
                     thinkingLevel = level
                 }
@@ -698,8 +709,8 @@ class WorkspaceAiAgent {
     ): GenerativeModel = Firebase.ai.generativeModel(
         modelName = modelName,
         generationConfig = generationConfig {
-            temperature = 0.7f
-            maxOutputTokens = 1600
+            temperature = 0.25f
+            maxOutputTokens = 2000
             thinkingConfig = thinkingConfig {
                 thinkingLevel = level
             }
@@ -715,6 +726,7 @@ class WorkspaceAiAgent {
         promptContent: Content,
         firstTokenTimeoutMs: Long = 5_000L,
         noSearchFallback: GenerativeModel? = null,
+        rawUserPrompt: String = "",
         onAccumulatedText: suspend (String) -> Unit,
     ): String {
         val sb = StringBuilder()
@@ -790,20 +802,36 @@ class WorkspaceAiAgent {
             }
         } catch (e: Exception) {
             if (noSearchFallback != null && isQuotaFailure(e)) {
-                Log.w(TAG, "Grounded search hit quota; retrying without googleSearch tool", e)
+                Log.w(TAG, "Grounded search hit quota; retrying with live web search context on noSearchFallback", e)
                 currentCoroutineContext().ensureActive()
                 sb.clear()
                 sources.clear()
+                val webReport = if (rawUserPrompt.isNotBlank() && webSearchClient.needsWebSearch(rawUserPrompt)) {
+                    webSearchClient.searchWeb(rawUserPrompt)
+                } else {
+                    WebSearchReport(rawUserPrompt, emptyList())
+                }
+                val fallbackPrompt = if (webReport.isNotEmpty) {
+                    content("user") {
+                        text("${webSearchClient.formatPromptContext(webReport)}\n\nFoydalanuvchi savoli: $rawUserPrompt")
+                    }
+                } else {
+                    promptContent
+                }
                 try {
                     withTimeout(FALLBACK_TIMEOUT_MS) {
                         val chat = noSearchFallback.startChat(history = historyContents)
-                        chat.sendMessageStream(promptContent).collect { chunk ->
+                        chat.sendMessageStream(fallbackPrompt).collect { chunk ->
                             val delta = chunk.text
                             if (!delta.isNullOrEmpty()) {
                                 sb.append(delta)
                                 onAccumulatedText(sb.toString())
                             }
                         }
+                    }
+                    if (webReport.isNotEmpty && sb.isNotBlank() && "http" !in sb.toString()) {
+                        sb.append(webSearchClient.formatSourcesFooter(webReport))
+                        onAccumulatedText(sb.toString())
                     }
                 } catch (fallbackErr: Exception) {
                     throw wrapAiFailureIfNeeded(fallbackErr)
@@ -830,7 +858,8 @@ class WorkspaceAiAgent {
         languageCode: String = "uz",
     ): Flow<String> = channelFlow {
         val sysPrompt = buildString {
-            appendLine("You are a fast, smart, polite AI assistant replying inside Telegram.")
+            appendLine("You are a fast, smart, highly accurate AI assistant replying inside Telegram.")
+            appendLine("Today's date: ${currentIsoDate()}.")
             if (isGroupChat) {
                 appendLine("Context: Telegram group '$chatTitle', replying to '$senderName'.")
             } else {
@@ -842,18 +871,22 @@ class WorkspaceAiAgent {
             appendLine(
                 """
                 
-                Rules:
+                Strict Accuracy Rules:
                 - Reply in the exact same language as the user's message (default ${languageDisplayName(languageCode)}; fluent in Uzbek Latin/Cyrillic, Russian, English).
-                - You have live Google Search enabled. Whenever a user asks about current information, universities, admission scores (kirish ballari), departments, prices, news, or real-world facts, search Google first and answer accurately with concrete details.
-                - Keep answers accurate, helpful, natural, and well-structured — never invent facts you don't know.
+                - You have live Google Search enabled. Whenever the user asks about universities, major counts, admission scores (kirish ballari), prices, laws, dates, news, or real-world facts, ALWAYS search Google first and base every number and list strictly on verified results.
+                - NEVER guess or fabricate numbers, passing scores, quotas, lists, or dates. If exact current-year figures are not found in search results, clearly state which year's data was found or what could not be verified.
                 - Use clean plain-text formatting for Telegram (simple `•` bullets and short paragraphs).
                 """.trimIndent()
             )
         }
 
-        // Flash-Lite + MINIMAL thinking + Google Search grounding gives fast answers with real web data.
-        val fastPrimary = createTelegramModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL, sysPrompt, enableGoogleSearch = true)
-        val flashFallback = createTelegramModel(FLASH_MODEL, ThinkingLevel.LOW, sysPrompt, enableGoogleSearch = true)
+        val isFactualQuery = webSearchClient.needsWebSearch(incomingText)
+        val fastPrimary = if (isFactualQuery) {
+            createTelegramModel(FLASH_MODEL, ThinkingLevel.LOW, sysPrompt, enableGoogleSearch = true)
+        } else {
+            createTelegramModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL, sysPrompt, enableGoogleSearch = false)
+        }
+        val flashFallback = createTelegramModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL, sysPrompt, enableGoogleSearch = isFactualQuery)
         val noSearchFallback = createTelegramModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL, sysPrompt, enableGoogleSearch = false)
 
         val historyContents = chatHistory.takeLast(20).map { (role, text) ->
@@ -870,8 +903,9 @@ class WorkspaceAiAgent {
             fallback = flashFallback,
             historyContents = historyContents,
             promptContent = promptContent,
-            firstTokenTimeoutMs = 12_000L,
+            firstTokenTimeoutMs = if (isFactualQuery) 12_000L else 5_000L,
             noSearchFallback = noSearchFallback,
+            rawUserPrompt = incomingText,
             onAccumulatedText = { partial -> send(partial) },
         )
         if (finalReply.isBlank()) {
