@@ -22,11 +22,11 @@ import java.util.concurrent.TimeUnit
  */
 class OpenAiCompatibleClient(
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectionPool(ConnectionPool(6, 5, TimeUnit.MINUTES))
+        .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
         .retryOnConnectionFailure(true)
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .writeTimeout(20, TimeUnit.SECONDS)
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(24, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
         .build(),
     private val webSearchClient: WebSearchGroundingClient = WebSearchGroundingClient(),
 ) {
@@ -70,12 +70,12 @@ class OpenAiCompatibleClient(
                     }
                 )
             }
-            chatHistory.takeLast(20).forEach { (role, text) ->
+            chatHistory.takeLast(10).forEach { (role, text) ->
                 val openAiRole = if (role == "model" || role == "assistant") "assistant" else "user"
                 put(
                     JSONObject().apply {
                         put("role", openAiRole)
-                        put("content", text.take(2500))
+                        put("content", text.take(1800))
                     }
                 )
             }
@@ -265,12 +265,12 @@ class OpenAiCompatibleClient(
         val includeSources = webSearchClient.userRequestedSources(userText)
 
         val contentsJson = JSONArray()
-        val normalizedHistory = chatHistory.takeLast(20)
+        val normalizedHistory = chatHistory.takeLast(10)
             .dropWhile { (role, _) -> role == "model" || role == "assistant" }
         normalizedHistory.forEach { (role, text) ->
             val geminiRole = if (role == "model" || role == "assistant") "model" else "user"
             val parts = JSONArray().apply {
-                put(JSONObject().apply { put("text", text.take(2500)) })
+                put(JSONObject().apply { put("text", text.take(1800)) })
             }
             contentsJson.put(
                 JSONObject().apply {
@@ -317,12 +317,19 @@ class OpenAiCompatibleClient(
             }
         )
 
+        val isMediaOrSearch = imageBytes != null || webSearchClient.needsWebSearch(userText)
         val attemptPlan = buildList {
-            val modelsToTry = linkedSetOf(cleanModel, "gemini-3.5-flash-lite", "gemini-3.8-flash")
-            modelsToTry.forEach { add(it to true) }
-            add(cleanModel to false)
-            if (cleanModel != "gemini-3.5-flash-lite") {
+            if (isMediaOrSearch) {
+                add(cleanModel to true)
+                if (cleanModel != "gemini-3.5-flash-lite") {
+                    add("gemini-3.5-flash-lite" to true)
+                }
                 add("gemini-3.5-flash-lite" to false)
+            } else {
+                add("gemini-3.5-flash-lite" to false)
+                if (cleanModel != "gemini-3.5-flash-lite") {
+                    add(cleanModel to false)
+                }
             }
         }
 
@@ -402,7 +409,7 @@ class OpenAiCompatibleClient(
                             }.getOrNull()?.takeIf { it.isNotBlank() }
                             val rawErr = parsedMsg ?: "Gemini API xatoligi (HTTP ${response.code})"
                             val retryableStatus = response.code == 429 || response.code == 404 ||
-                                (response.code == 400 && useSearch)
+                                response.code >= 500 || (response.code == 400 && useSearch)
                             if (retryableStatus) {
                                 lastFailure = GeminiHttpFailure(response.code, rawErr)
                                 return@use

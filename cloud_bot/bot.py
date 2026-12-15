@@ -83,9 +83,10 @@ if not WEBHOOK_PATH.startswith("/"):
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
 
 TELEGRAM_MSG_LIMIT = 4000
-STREAM_EDIT_INTERVAL_SEC = 0.75
+STREAM_EDIT_INTERVAL_SEC = 1.35
 MIN_FIRST_STREAM_CHARS = 24
-MAX_EXCERPT_CHARS = 2200
+MIN_STREAM_EDIT_DELTA_CHARS = 32
+MAX_EXCERPT_CHARS = 1800
 
 logging.basicConfig(
     format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
@@ -528,18 +529,18 @@ async def _fetch_wiki_results(
 
 
 async def fetch_live_web_results(
-    query: str, max_results: int = 6, allow_social_links: bool = False
+    query: str, max_results: int = 5, allow_social_links: bool = False
 ) -> list[dict[str, Any]]:
     clean = _normalize_uzbek_query(query)[:220]
     if not clean:
         return []
-    timeout = aiohttp.ClientTimeout(total=7.0)
+    timeout = aiohttp.ClientTimeout(total=3.5)
     async with aiohttp.ClientSession(timeout=timeout) as session:
         ddg_uz, ddg_general, uz_wiki, ru_wiki = await asyncio.gather(
-            _fetch_ddg_results(session, f"{clean} site:uz", 7),
-            _fetch_ddg_results(session, clean, 7),
-            _fetch_wiki_results(session, "uz", clean, 2),
-            _fetch_wiki_results(session, "ru", clean, 2),
+            asyncio.wait_for(_fetch_ddg_results(session, f"{clean} site:uz", 6), timeout=2.0),
+            asyncio.wait_for(_fetch_ddg_results(session, clean, 6), timeout=2.0),
+            asyncio.wait_for(_fetch_wiki_results(session, "uz", clean, 2), timeout=1.4),
+            asyncio.wait_for(_fetch_wiki_results(session, "ru", clean, 2), timeout=1.4),
             return_exceptions=True,
         )
         raw_merged: list[dict[str, Any]] = []
@@ -550,13 +551,19 @@ async def fetch_live_web_results(
         tokens = _extract_query_tokens(clean)
         ranked = _deduplicate_and_rank(raw_merged, tokens, allow_social_links)[:max_results]
         if ranked:
-            excerpts = await asyncio.gather(
-                *(_fetch_clean_page_excerpt(session, item["url"]) for item in ranked[:3]),
-                return_exceptions=True,
-            )
-            for idx, excerpt in enumerate(excerpts):
-                if isinstance(excerpt, str) and excerpt:
-                    ranked[idx]["page_excerpt"] = excerpt
+            try:
+                excerpts = await asyncio.wait_for(
+                    asyncio.gather(
+                        *(_fetch_clean_page_excerpt(session, item["url"]) for item in ranked[:2]),
+                        return_exceptions=True,
+                    ),
+                    timeout=1.6,
+                )
+                for idx, excerpt in enumerate(excerpts):
+                    if isinstance(excerpt, str) and excerpt:
+                        ranked[idx]["page_excerpt"] = excerpt
+            except asyncio.TimeoutError:
+                pass
         return ranked
 
 
@@ -571,6 +578,7 @@ async def stream_ai_text_to_telegram(
     sent_msg: Message | None = None
     last_published = ""
     last_edit_ts = 0.0
+    edit_cooldown_until = 0.0
 
     async for delta in delta_iter:
         if not delta:
@@ -585,20 +593,21 @@ async def stream_ai_text_to_telegram(
                 try:
                     sent_msg = await send_reply(context, source_message, preview)
                     last_published = preview
-                    last_edit_ts = now
+                    last_edit_ts = time.monotonic()
                 except TelegramError:
                     pass
         elif (
-            now - last_edit_ts >= STREAM_EDIT_INTERVAL_SEC
+            now >= edit_cooldown_until
+            and now - last_edit_ts >= STREAM_EDIT_INTERVAL_SEC
             and len(clean) <= TELEGRAM_MSG_LIMIT
-            and clean != last_published
+            and len(clean) - len(last_published) >= MIN_STREAM_EDIT_DELTA_CHARS
         ):
             try:
                 await edit_reply(context, source_message, sent_msg, clean)
                 last_published = clean
-                last_edit_ts = now
+                last_edit_ts = time.monotonic()
             except RetryAfter as retry_exc:
-                await asyncio.sleep(float(retry_exc.retry_after))
+                edit_cooldown_until = time.monotonic() + min(float(retry_exc.retry_after), 8.0)
             except TelegramError:
                 pass
 
@@ -616,8 +625,14 @@ async def stream_ai_text_to_telegram(
         if final_text != last_published:
             try:
                 await edit_reply(context, source_message, sent_msg, final_text)
+            except RetryAfter as retry_exc:
+                await asyncio.sleep(min(float(retry_exc.retry_after) + 0.2, 4.0))
+                try:
+                    await edit_reply(context, source_message, sent_msg, final_text)
+                except TelegramError:
+                    await send_reply(context, source_message, final_text)
             except TelegramError:
-                pass
+                await send_reply(context, source_message, final_text)
     else:
         parts = split_message(final_text)
         try:
@@ -663,9 +678,9 @@ async def stream_gemini_native_answer(
     )
 
     contents: list[dict[str, Any]] = []
-    for item in history.get(chat_key):
+    for item in history.get(chat_key)[-10:]:
         role = "model" if item["role"] == "assistant" else "user"
-        contents.append({"role": role, "parts": [{"text": item["content"]}]})
+        contents.append({"role": role, "parts": [{"text": item["content"][:1800]}]})
 
     current_parts: list[dict[str, Any]] = [{"text": user_text}]
     if media_b64 and media_mime:
@@ -786,7 +801,7 @@ async def stream_ai_answer(
         f"{source_rule}"
     )
     messages: list[dict[str, Any]] = [{"role": "system", "content": system_content}]
-    messages.extend(history.get(chat_key))
+    messages.extend(history.get(chat_key)[-10:])
 
     search_results: list[dict[str, Any]] = []
     if not image_b64 and ENABLE_WEB_SEARCH and needs_web_search(user_text):
@@ -942,10 +957,6 @@ async def handle_text_photo_or_voice(update: Update, context: ContextTypes.DEFAU
     c_key = chat_key_for(message)
     lock = chat_locks[c_key]
 
-    if lock.locked():
-        await send_reply(context, message, "Oldingi javobni tayyorlayapman, bir oz kuting...")
-        return
-
     async with lock:
         try:
             biz_id = getattr(message, "business_connection_id", None)
@@ -1005,19 +1016,32 @@ async def handle_text_photo_or_voice(update: Update, context: ContextTypes.DEFAU
                 image_b64 = base64.b64encode(raw_bytes).decode("ascii")
                 history_note = f"[Rasm yuborildi] {user_prompt}"
 
-            answer = await stream_ai_answer(
-                chat_key=c_key,
-                user_text=user_prompt,
-                image_b64=image_b64,
-                context=context,
-                source_message=message,
-                audio_b64=audio_b64,
-                audio_mime=audio_mime,
+            answer = await asyncio.wait_for(
+                stream_ai_answer(
+                    chat_key=c_key,
+                    user_text=user_prompt,
+                    image_b64=image_b64,
+                    context=context,
+                    source_message=message,
+                    audio_b64=audio_b64,
+                    audio_mime=audio_mime,
+                ),
+                timeout=42.0,
             )
 
             history.append(c_key, "user", history_note)
             history.append(c_key, "assistant", answer)
 
+        except asyncio.TimeoutError:
+            logger.warning("Javob tayyorlash vaqti tugadi (chat=%s)", c_key)
+            try:
+                await send_reply(
+                    context,
+                    message,
+                    "Server javobi juda cho'zilib ketdi. Iltimos, savolingizni qaytadan yuboring.",
+                )
+            except TelegramError:
+                pass
         except Exception as exc:
             logger.exception("Xabarni qayta ishlashda xato: %s", exc)
             try:

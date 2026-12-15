@@ -45,16 +45,18 @@ data class WebSearchReport(
  */
 class WebSearchGroundingClient(
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(4, TimeUnit.SECONDS)
-        .readTimeout(5, TimeUnit.SECONDS)
+        .connectTimeout(2500, TimeUnit.MILLISECONDS)
+        .readTimeout(2800, TimeUnit.MILLISECONDS)
+        .callTimeout(3200, TimeUnit.MILLISECONDS)
         .followRedirects(true)
         .build(),
 ) {
     companion object {
         private const val TAG = "WebSearchGrounding"
-        private const val SEARCH_TIMEOUT_MS = 7_000L
-        private const val MAX_PAGE_BYTES = 260_000
-        private const val MAX_EXCERPT_CHARS = 2_200
+        private const val SEARCH_TIMEOUT_MS = 3_200L
+        private const val PAGE_FETCH_TIMEOUT_MS = 1_600L
+        private const val MAX_PAGE_BYTES = 96_000
+        private const val MAX_EXCERPT_CHARS = 1_800
         private const val USER_AGENT =
             "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
 
@@ -132,7 +134,7 @@ class WebSearchGroundingClient(
         return false
     }
 
-    suspend fun searchWeb(query: String, maxResults: Int = 6): WebSearchReport {
+    suspend fun searchWeb(query: String, maxResults: Int = 5): WebSearchReport {
         val normalizedQuery = normalizeUzbekQuery(query).take(220)
         val askedForSources = userRequestedSources(query)
         if (normalizedQuery.isBlank()) {
@@ -143,10 +145,26 @@ class WebSearchGroundingClient(
             withContext(Dispatchers.IO) {
                 coroutineScope {
                     val officialSiteQuery = "$normalizedQuery site:uz"
-                    val ddgGeneralDeferred = async { runCatching { fetchDuckDuckGoHtml(normalizedQuery, 7) }.getOrDefault(emptyList()) }
-                    val ddgUzOfficialDeferred = async { runCatching { fetchDuckDuckGoHtml(officialSiteQuery, 7) }.getOrDefault(emptyList()) }
-                    val uzWikiDeferred = async { runCatching { fetchWikipediaSearch("uz", normalizedQuery, 2) }.getOrDefault(emptyList()) }
-                    val ruWikiDeferred = async { runCatching { fetchWikipediaSearch("ru", normalizedQuery, 2) }.getOrDefault(emptyList()) }
+                    val ddgGeneralDeferred = async {
+                        withTimeoutOrNull(2_000L) {
+                            runCatching { fetchDuckDuckGoHtml(normalizedQuery, 6) }.getOrDefault(emptyList())
+                        }.orEmpty()
+                    }
+                    val ddgUzOfficialDeferred = async {
+                        withTimeoutOrNull(2_000L) {
+                            runCatching { fetchDuckDuckGoHtml(officialSiteQuery, 6) }.getOrDefault(emptyList())
+                        }.orEmpty()
+                    }
+                    val uzWikiDeferred = async {
+                        withTimeoutOrNull(1_400L) {
+                            runCatching { fetchWikipediaSearch("uz", normalizedQuery, 2) }.getOrDefault(emptyList())
+                        }.orEmpty()
+                    }
+                    val ruWikiDeferred = async {
+                        withTimeoutOrNull(1_400L) {
+                            runCatching { fetchWikipediaSearch("ru", normalizedQuery, 2) }.getOrDefault(emptyList())
+                        }.orEmpty()
+                    }
 
                     val rawMerged = ArrayList<WebSearchItem>()
                     rawMerged.addAll(ddgUzOfficialDeferred.await())
@@ -161,15 +179,17 @@ class WebSearchGroundingClient(
                         allowSocialLinks = askedForSources,
                     ).take(maxResults)
 
-                    // Fetch full readable text from top 3 official/relevant pages in parallel
-                    val topForFetch = ranked.take(3).map { item ->
-                        async {
-                            val excerpt = runCatching { fetchCleanPageExcerpt(item.url) }.getOrDefault("")
-                            if (excerpt.isNotBlank()) item.copy(pageExcerpt = excerpt) else item
-                        }
-                    }
-                    val enrichedTop = topForFetch.awaitAll()
-                    enrichedTop + ranked.drop(3)
+                    // Fetch full readable text from top 2 official pages under strict 1.6s budget
+                    val enrichedTop = withTimeoutOrNull(PAGE_FETCH_TIMEOUT_MS) {
+                        ranked.take(2).map { item ->
+                            async {
+                                val excerpt = runCatching { fetchCleanPageExcerpt(item.url) }.getOrDefault("")
+                                if (excerpt.isNotBlank()) item.copy(pageExcerpt = excerpt) else item
+                            }
+                        }.awaitAll()
+                    } ?: ranked.take(2)
+
+                    enrichedTop + ranked.drop(2)
                 }
             }
         }.orEmpty()

@@ -73,8 +73,8 @@ class WorkspaceAiAgent {
         private const val PRIMARY_MODEL = "gemini-4-hydrogen"
         private const val FLASH_MODEL = "gemini-3.8-flash"
         private const val FALLBACK_MODEL = "gemini-3.5-flash-lite"
-        private const val PRIMARY_TIMEOUT_MS = 25_000L
-        private const val FALLBACK_TIMEOUT_MS = 35_000L
+        private const val PRIMARY_TIMEOUT_MS = 18_000L
+        private const val FALLBACK_TIMEOUT_MS = 22_000L
 
         private val TRANSIENT_HTTP_REGEX = Regex("\\b(?:429|503|504)\\b")
         private val NON_TRANSIENT_HTTP_REGEX = Regex("\\b(?:400|401|403)\\b")
@@ -912,16 +912,16 @@ class WorkspaceAiAgent {
 
         val isFactualQuery = webSearchClient.needsWebSearch(incomingText)
         val fastPrimary = if (isFactualQuery) {
-            createTelegramModel(FLASH_MODEL, ThinkingLevel.LOW, sysPrompt, enableGoogleSearch = true)
+            createTelegramModel(FLASH_MODEL, ThinkingLevel.MINIMAL, sysPrompt, enableGoogleSearch = true)
         } else {
             createTelegramModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL, sysPrompt, enableGoogleSearch = false)
         }
         val flashFallback = createTelegramModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL, sysPrompt, enableGoogleSearch = isFactualQuery)
         val noSearchFallback = createTelegramModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL, sysPrompt, enableGoogleSearch = false)
 
-        val historyContents = chatHistory.takeLast(20).map { (role, text) ->
+        val historyContents = chatHistory.takeLast(10).map { (role, text) ->
             content(if (role == "model") "model" else "user") {
-                text(text.take(2500))
+                text(text.take(1800))
             }
         }
         val promptContent = content("user") {
@@ -933,7 +933,7 @@ class WorkspaceAiAgent {
             fallback = flashFallback,
             historyContents = historyContents,
             promptContent = promptContent,
-            firstTokenTimeoutMs = if (isFactualQuery) 12_000L else 5_000L,
+            firstTokenTimeoutMs = if (isFactualQuery) 6_500L else 3_500L,
             noSearchFallback = noSearchFallback,
             rawUserPrompt = incomingText,
             includeSources = includeSources,
@@ -1047,7 +1047,7 @@ class WorkspaceAiAgent {
             )
         }
 
-        val voicePrimary = createTelegramModel(FLASH_MODEL, ThinkingLevel.LOW, sysPrompt, enableGoogleSearch = true)
+        val voicePrimary = createTelegramModel(FLASH_MODEL, ThinkingLevel.MINIMAL, sysPrompt, enableGoogleSearch = true)
         val voiceFallback = createTelegramModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL, sysPrompt, enableGoogleSearch = true)
         val noSearchVoiceFallback = createTelegramModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL, sysPrompt, enableGoogleSearch = false)
 
@@ -1059,7 +1059,7 @@ class WorkspaceAiAgent {
             text(userTask)
         }
 
-        val historyContents = chatHistory.takeLast(8).map { (role, text) ->
+        val historyContents = chatHistory.takeLast(6).map { (role, text) ->
             content(if (role == "model") "model" else "user") {
                 text(text.take(1500))
             }
@@ -1070,7 +1070,7 @@ class WorkspaceAiAgent {
             fallback = voiceFallback,
             historyContents = historyContents,
             promptContent = promptContent,
-            firstTokenTimeoutMs = 14_000L,
+            firstTokenTimeoutMs = 9_000L,
             noSearchFallback = noSearchVoiceFallback,
             includeSources = includeSources,
             onAccumulatedText = { partial -> send(partial) },

@@ -14,16 +14,19 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
@@ -121,9 +124,11 @@ object TelegramBotController {
     private const val KEY_REPLIED_COUNT = "replied_count"
     private const val KEY_LOGS_JSON = "chat_logs_json"
 
-    private const val STREAM_EDIT_INTERVAL_MS = 650L
+    private const val STREAM_EDIT_INTERVAL_MS = 1_350L
     private const val MIN_FIRST_STREAM_CHARS = 24
+    private const val MIN_STREAM_EDIT_DELTA_CHARS = 32
     private const val MAX_SINGLE_MESSAGE_CHARS = 3900
+    private const val PER_MESSAGE_TURN_TIMEOUT_MS = 40_000L
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val api = TelegramBotApiClient()
@@ -133,7 +138,8 @@ object TelegramBotController {
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
         .build()
-    private val chatMutexes = ConcurrentHashMap<String, Mutex>()
+    private val activeChatJobs = ConcurrentHashMap<String, Job>()
+    private val chatQueueLock = Any()
     private val logWriteLock = Any()
 
     @Volatile
@@ -533,31 +539,18 @@ object TelegramBotController {
                             if (!isActive) break
                             val isBusiness = item.businessConnectionId != null
                             val chatKey = if (isBusiness) "biz_${item.chatId}" else "bot_${item.chatId}"
-                            scope.launch {
-                                val mutex = chatMutexes.getOrPut(chatKey) { Mutex() }
-                                if (!mutex.tryLock()) {
-                                    runCatching {
-                                        api.sendMessage(
-                                            botToken = currentToken,
-                                            chatId = item.chatId,
-                                            text = "⏳ Oldingi javobni tayyorlayapman, bir oz kuting...",
-                                            replyToMessageId = if (item.isGroupChat) item.messageId else null,
-                                            messageThreadId = item.messageThreadId,
-                                            businessConnectionId = item.businessConnectionId,
-                                        )
-                                    }
-                                    return@launch
-                                }
-                                try {
+                            synchronized(chatQueueLock) {
+                                val previousJob = activeChatJobs[chatKey]
+                                val nextJob = scope.launch {
+                                    runCatching { previousJob?.join() }
                                     handleIncomingBotUpdate(
                                         appCtx = appCtx,
                                         token = currentToken,
                                         cfg = _uiState.value.config,
                                         item = item,
                                     )
-                                } finally {
-                                    mutex.unlock()
                                 }
+                                activeChatJobs[chatKey] = nextJob
                             }
                         }
                     } catch (e: CancellationException) {
@@ -872,82 +865,88 @@ object TelegramBotController {
                 api.sendChatAction(token, item.chatId, "typing", item.messageThreadId, item.businessConnectionId)
             }
 
-            val snapshotHistory = store.getHistory(chatKey)
-            val imgBytes = if (item.photoFileId != null) {
-                api.downloadTelegramFile(token, item.photoFileId)
-            } else {
-                null
-            }
-            val rawAudioBytes = if (item.audioFileId != null) {
-                api.downloadTelegramFile(token, item.audioFileId)
-            } else {
-                null
-            }
-
-            var effectiveUserText = item.text
-            var audioBytesForAi: ByteArray? = rawAudioBytes
-            if (rawAudioBytes != null && cfg.aiProvider != "gemini" && cfg.aiProvider != "gemini_api") {
-                if (cfg.aiProvider == "openrouter") {
-                    throw IllegalStateException("OpenRouter ovozli xabarlarni qo'llab-quvvatlamaydi. Ovoz uchun Gemini yoki Groq ni tanlang.")
-                }
-                val transcript = openAiClient.transcribeAudio(
-                    apiKey = cfg.aiApiKey,
-                    baseUrl = cfg.aiBaseUrl,
-                    audioBytes = rawAudioBytes,
-                    mimeType = item.audioMimeType ?: "audio/ogg",
-                )
-                effectiveUserText = if (item.text.isNotBlank()) {
-                    "${item.text}\n[Ovozli xabar matni]: $transcript"
-                } else {
-                    transcript
-                }
-                displayUserText = "[Ovoz] $transcript"
-                audioBytesForAi = null
-            }
-
-            val replyFlow = buildReplyFlow(
-                cfg = cfg,
-                item = item,
-                snapshotHistory = snapshotHistory,
-                imgBytes = imgBytes,
-                audioBytes = audioBytesForAi,
-                effectiveUserText = effectiveUserText,
-            )
-
             var sentMessageId: Long? = null
             var lastPublishedText = ""
             var lastPublishTimeMs = 0L
+            var editCooldownUntilMs = 0L
             var latestAccumulated = ""
 
-            replyFlow.collect { accumulated ->
-                latestAccumulated = accumulated
-                val clean = accumulated.trim()
-                if (clean.isBlank()) return@collect
+            withTimeout(PER_MESSAGE_TURN_TIMEOUT_MS) {
+                val snapshotHistory = store.getHistory(chatKey)
+                val imgBytes = if (item.photoFileId != null) {
+                    api.downloadTelegramFile(token, item.photoFileId)
+                } else {
+                    null
+                }
+                val rawAudioBytes = if (item.audioFileId != null) {
+                    api.downloadTelegramFile(token, item.audioFileId)
+                } else {
+                    null
+                }
 
-                val now = System.currentTimeMillis()
-                if (sentMessageId == null) {
-                    val readyForInitialSend = clean.length >= MIN_FIRST_STREAM_CHARS ||
-                        clean.endsWith(".") || clean.endsWith("!") || clean.endsWith("?") || clean.endsWith("\n")
-                    if (readyForInitialSend) {
-                        val preview = clean.take(MAX_SINGLE_MESSAGE_CHARS)
-                        val msgId = runCatching {
-                            api.sendMessageReturningId(
-                                botToken = token,
-                                chatId = item.chatId,
-                                text = preview,
-                                replyToMessageId = replyMsgId,
-                                messageThreadId = item.messageThreadId,
-                                businessConnectionId = item.businessConnectionId,
-                            )
-                        }.getOrNull()
-                        if (msgId != null) {
-                            sentMessageId = msgId
-                            lastPublishedText = preview
-                            lastPublishTimeMs = now
-                        }
+                var effectiveUserText = item.text
+                var audioBytesForAi: ByteArray? = rawAudioBytes
+                if (rawAudioBytes != null && cfg.aiProvider != "gemini" && cfg.aiProvider != "gemini_api") {
+                    if (cfg.aiProvider == "openrouter") {
+                        throw IllegalStateException("OpenRouter ovozli xabarlarni qo'llab-quvvatlamaydi. Ovoz uchun Gemini yoki Groq ni tanlang.")
                     }
-                } else if (now - lastPublishTimeMs >= STREAM_EDIT_INTERVAL_MS && clean.length <= MAX_SINGLE_MESSAGE_CHARS) {
-                    if (clean != lastPublishedText) {
+                    val transcript = openAiClient.transcribeAudio(
+                        apiKey = cfg.aiApiKey,
+                        baseUrl = cfg.aiBaseUrl,
+                        audioBytes = rawAudioBytes,
+                        mimeType = item.audioMimeType ?: "audio/ogg",
+                    )
+                    effectiveUserText = if (item.text.isNotBlank()) {
+                        "${item.text}\n[Ovozli xabar matni]: $transcript"
+                    } else {
+                        transcript
+                    }
+                    displayUserText = "[Ovoz] $transcript"
+                    audioBytesForAi = null
+                }
+
+                val replyFlow = buildReplyFlow(
+                    cfg = cfg,
+                    item = item,
+                    snapshotHistory = snapshotHistory,
+                    imgBytes = imgBytes,
+                    audioBytes = audioBytesForAi,
+                    effectiveUserText = effectiveUserText,
+                )
+
+                replyFlow.conflate().collect { accumulated ->
+                    latestAccumulated = accumulated
+                    val clean = accumulated.trim()
+                    if (clean.isBlank()) return@collect
+
+                    val now = System.currentTimeMillis()
+                    if (sentMessageId == null) {
+                        val readyForInitialSend = clean.length >= MIN_FIRST_STREAM_CHARS ||
+                            clean.endsWith(".") || clean.endsWith("!") || clean.endsWith("?") || clean.endsWith("\n")
+                        if (readyForInitialSend) {
+                            val preview = clean.take(MAX_SINGLE_MESSAGE_CHARS)
+                            val msgId = runCatching {
+                                api.sendMessageReturningId(
+                                    botToken = token,
+                                    chatId = item.chatId,
+                                    text = preview,
+                                    replyToMessageId = replyMsgId,
+                                    messageThreadId = item.messageThreadId,
+                                    businessConnectionId = item.businessConnectionId,
+                                )
+                            }.getOrNull()
+                            if (msgId != null) {
+                                sentMessageId = msgId
+                                lastPublishedText = preview
+                                lastPublishTimeMs = System.currentTimeMillis()
+                            }
+                        }
+                    } else if (
+                        now >= editCooldownUntilMs &&
+                        now - lastPublishTimeMs >= STREAM_EDIT_INTERVAL_MS &&
+                        clean.length <= MAX_SINGLE_MESSAGE_CHARS &&
+                        clean.length - lastPublishedText.length >= MIN_STREAM_EDIT_DELTA_CHARS
+                    ) {
                         runCatching {
                             api.editMessageText(
                                 botToken = token,
@@ -958,7 +957,12 @@ object TelegramBotController {
                             )
                         }.onSuccess {
                             lastPublishedText = clean
-                            lastPublishTimeMs = now
+                            lastPublishTimeMs = System.currentTimeMillis()
+                        }.onFailure { err ->
+                            val retrySec = extractTelegramRetryAfterSec(err.message)
+                            if (retrySec > 0L) {
+                                editCooldownUntilMs = System.currentTimeMillis() + (retrySec * 1000L).coerceAtMost(8_000L)
+                            }
                         }
                     }
                 }
@@ -968,56 +972,14 @@ object TelegramBotController {
                 "Kechirasiz, javob shakllantira olmadim. Savolni boshqacha yozib ko'ring."
             }
 
-            val msgIdSnapshot = sentMessageId
-            if (msgIdSnapshot == null) {
-                api.sendMessage(
-                    botToken = token,
-                    chatId = item.chatId,
-                    text = finalReply,
-                    replyToMessageId = replyMsgId,
-                    messageThreadId = item.messageThreadId,
-                    businessConnectionId = item.businessConnectionId,
-                )
-            } else if (finalReply.length <= MAX_SINGLE_MESSAGE_CHARS) {
-                if (finalReply != lastPublishedText) {
-                    try {
-                        api.editMessageText(
-                            botToken = token,
-                            chatId = item.chatId,
-                            messageId = msgIdSnapshot,
-                            text = finalReply,
-                            businessConnectionId = item.businessConnectionId,
-                        )
-                    } catch (editErr: Exception) {
-                        val msg = editErr.message.orEmpty().lowercase()
-                        if ("not modified" !in msg) throw editErr
-                    }
-                }
-            } else {
-                val parts = TelegramBotApiClient.splitTelegramMessage(finalReply, TelegramBotApiClient.TELEGRAM_MSG_LIMIT)
-                val firstPart = parts.firstOrNull().orEmpty()
-                if (firstPart.isNotBlank() && firstPart != lastPublishedText) {
-                    runCatching {
-                        api.editMessageText(
-                            botToken = token,
-                            chatId = item.chatId,
-                            messageId = msgIdSnapshot,
-                            text = firstPart,
-                            businessConnectionId = item.businessConnectionId,
-                        )
-                    }
-                }
-                parts.drop(1).forEach { extraPart ->
-                    api.sendMessageReturningId(
-                        botToken = token,
-                        chatId = item.chatId,
-                        text = extraPart,
-                        replyToMessageId = null,
-                        messageThreadId = item.messageThreadId,
-                        businessConnectionId = item.businessConnectionId,
-                    )
-                }
-            }
+            deliverFinalTelegramReply(
+                token = token,
+                item = item,
+                replyMsgId = replyMsgId,
+                sentMessageId = sentMessageId,
+                lastPublishedText = lastPublishedText,
+                finalReply = finalReply,
+            )
 
             store.appendTurn(chatKey, displayUserText, finalReply)
 
@@ -1043,6 +1005,43 @@ object TelegramBotController {
                 it.copy(
                     statusText = "Faol ($botLabel) — Ilova ichida ishlamoqda",
                     lastError = null,
+                )
+            }
+        } catch (e: TimeoutCancellationException) {
+            if (!currentCoroutineContext().isActive) throw e
+            Log.w(TAG, "Timed out generating reply for ${item.chatTitle}")
+            val errMsg = "Javob berish vaqti tugadi (internet yoki AI server sekinlashdi)."
+            runCatching {
+                api.sendMessage(
+                    botToken = token,
+                    chatId = item.chatId,
+                    text = "⏱️ Server javobi juda cho'zilib ketdi. Iltimos, savolingizni qaytadan yuboring.",
+                    replyToMessageId = replyMsgId,
+                    messageThreadId = item.messageThreadId,
+                    businessConnectionId = item.businessConnectionId,
+                )
+            }
+            recordInteraction(
+                appCtx = appCtx,
+                chatKey = chatKey,
+                chatId = item.chatId,
+                chatTitle = item.chatTitle,
+                senderId = item.senderId,
+                senderName = item.senderName,
+                senderUsername = item.senderUsername,
+                userMessage = displayUserText,
+                aiReply = "",
+                sourceTag = sourceTag,
+                isGroupChat = item.isGroupChat,
+                timeStr = timeStr,
+                error = errMsg,
+                countAsReply = false,
+            )
+            val botLabel = cfg.botUsername.takeIf { it.isNotBlank() }?.let { "@$it" } ?: "Telegram Bot"
+            _uiState.update {
+                it.copy(
+                    lastError = errMsg,
+                    statusText = "Faol ($botLabel) — Ilova ichida ishlamoqda",
                 )
             }
         } catch (e: CancellationException) {
@@ -1083,6 +1082,101 @@ object TelegramBotController {
                     statusText = "Faol ($botLabel) — Ilova ichida ishlamoqda",
                 )
             }
+        }
+    }
+
+    private fun extractTelegramRetryAfterSec(errorMessage: String?): Long {
+        if (errorMessage.isNullOrBlank()) return 0L
+        return Regex("retry after\\s+(\\d+)", RegexOption.IGNORE_CASE)
+            .find(errorMessage)
+            ?.groupValues
+            ?.getOrNull(1)
+            ?.toLongOrNull()
+            ?: 0L
+    }
+
+    private suspend fun deliverFinalTelegramReply(
+        token: String,
+        item: TelegramUpdateItem,
+        replyMsgId: Long?,
+        sentMessageId: Long?,
+        lastPublishedText: String,
+        finalReply: String,
+    ) {
+        if (sentMessageId == null) {
+            api.sendMessage(
+                botToken = token,
+                chatId = item.chatId,
+                text = finalReply,
+                replyToMessageId = replyMsgId,
+                messageThreadId = item.messageThreadId,
+                businessConnectionId = item.businessConnectionId,
+            )
+            return
+        }
+
+        if (finalReply.length <= MAX_SINGLE_MESSAGE_CHARS) {
+            if (finalReply == lastPublishedText) return
+            try {
+                api.editMessageText(
+                    botToken = token,
+                    chatId = item.chatId,
+                    messageId = sentMessageId,
+                    text = finalReply,
+                    businessConnectionId = item.businessConnectionId,
+                )
+            } catch (editErr: Exception) {
+                val msg = editErr.message.orEmpty().lowercase()
+                if ("not modified" in msg) return
+                val retrySec = extractTelegramRetryAfterSec(editErr.message)
+                if (retrySec > 0L) {
+                    delay((retrySec * 1000L + 200L).coerceAtMost(4_500L))
+                }
+                val retried = runCatching {
+                    api.editMessageText(
+                        botToken = token,
+                        chatId = item.chatId,
+                        messageId = sentMessageId,
+                        text = finalReply,
+                        businessConnectionId = item.businessConnectionId,
+                    )
+                }
+                if (retried.isFailure) {
+                    api.sendMessage(
+                        botToken = token,
+                        chatId = item.chatId,
+                        text = finalReply,
+                        replyToMessageId = replyMsgId,
+                        messageThreadId = item.messageThreadId,
+                        businessConnectionId = item.businessConnectionId,
+                    )
+                }
+            }
+            return
+        }
+
+        val parts = TelegramBotApiClient.splitTelegramMessage(finalReply, TelegramBotApiClient.TELEGRAM_MSG_LIMIT)
+        val firstPart = parts.firstOrNull().orEmpty()
+        if (firstPart.isNotBlank() && firstPart != lastPublishedText) {
+            runCatching {
+                api.editMessageText(
+                    botToken = token,
+                    chatId = item.chatId,
+                    messageId = sentMessageId,
+                    text = firstPart,
+                    businessConnectionId = item.businessConnectionId,
+                )
+            }
+        }
+        parts.drop(1).forEach { extraPart ->
+            api.sendMessageReturningId(
+                botToken = token,
+                chatId = item.chatId,
+                text = extraPart,
+                replyToMessageId = null,
+                messageThreadId = item.messageThreadId,
+                businessConnectionId = item.businessConnectionId,
+            )
         }
     }
 
