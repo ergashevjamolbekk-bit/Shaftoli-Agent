@@ -86,7 +86,7 @@ TELEGRAM_MSG_LIMIT = 4000
 STREAM_EDIT_INTERVAL_SEC = 1.35
 MIN_FIRST_STREAM_CHARS = 24
 MIN_STREAM_EDIT_DELTA_CHARS = 32
-MAX_EXCERPT_CHARS = 1800
+MAX_EXCERPT_CHARS = 5000
 
 logging.basicConfig(
     format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
@@ -288,15 +288,23 @@ JUNK_DOMAINS = {
 HIGH_AUTHORITY_DOMAINS = (
     "gov.uz", "lex.uz", "uzbmb.uz", "dtm.uz", "bilim.uz", "edu.uz",
     "my.gov.uz", "stat.uz", "cbu.uz", "prezident.uz", "soliq.uz", "norma.uz",
+    "oliygoh.uz", "infoedu.uz", "abituriyent.info", "abt.uz", "mandat.uzbmb.uz",
+    "testmakon.uz", "otm.uz", "akadem.uz", "ilmlar.uz",
     "univ-silkroad.uz", "tuit.uz", "nuu.uz", "tsul.uz", "tdiu.uz", "samdu.uz",
     "kun.uz", "gazeta.uz", "uza.uz", "daryo.uz", "spot.uz", "xabar.uz",
+)
+UZ_EDU_QUERY_CUES = (
+    "universitet", "institut", "oliygoh", "otm", "kirish ball", "o'tish ball", "otish ball",
+    "ballar", "ballari", "yo'nalish", "yonalish", "kvota", "qabul", "bakalavr", "magistratura",
+    "контракт", "грант", "проходной балл", "университет", "институт", "направлен",
 )
 STOP_WORDS = {
     "va", "ham", "bilan", "uchun", "qancha", "nechta", "qanday", "qaysi",
     "mavjud", "nima", "bor", "bu", "ushbu", "haqida", "dan", "ning",
+    "shahridagi", "tumanidagi", "viloyatidagi", "ularning",
 }
 SEARCH_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
     "Accept-Language": "uz-UZ,uz;q=0.9,ru;q=0.8,en;q=0.7",
 }
 
@@ -416,10 +424,12 @@ def _strip_html(raw: str) -> str:
 def _extract_readable_excerpt(html: str) -> str:
     if not html:
         return ""
+    main_m = re.search(r"<main[^>]*>(.*?)</main>", html, flags=re.IGNORECASE | re.DOTALL)
+    src_slice = main_m.group(1) if main_m and len(main_m.group(1)) >= 300 else html
     without_noise = re.sub(
         r"<(script|style|noscript|nav|header|footer|svg)[^>]*>.*?</\1>",
         " ",
-        html,
+        src_slice,
         flags=re.IGNORECASE | re.DOTALL,
     )
     without_noise = re.sub(
@@ -441,6 +451,118 @@ def _extract_readable_excerpt(html: str) -> str:
     return cut.strip()
 
 
+def _is_uz_edu_query(query: str) -> bool:
+    lower = _normalize_uzbek_query(query).lower()
+    return any(cue in lower for cue in UZ_EDU_QUERY_CUES)
+
+
+def _build_search_query(normalized_query: str) -> str:
+    cleaned = re.sub(
+        r"\b(shahridagi|tumanidagi|viloyatidagi|nechta|qanday|qancha|qaysi|mavjud|ushbu|haqida|ma'lumot|malumot|ber|ayting|topib|iltimos|va|ham|bor)\b",
+        " ",
+        normalized_query.replace('"', " ").replace("?", " ").replace("!", " "),
+        flags=re.IGNORECASE,
+    )
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for w in cleaned.split():
+        low = w.lower()
+        if low not in seen:
+            seen.add(low)
+            deduped.append(w)
+    compact = " ".join(deduped).strip()
+    if sum(1 for w in deduped if len(w) >= 2) >= 2:
+        return compact[:140].strip()
+    return normalized_query[:140].strip()
+
+
+def _match_portal_slugs(
+    html: str, href_regex: str, base_url: str, source_name: str, tokens: list[str]
+) -> list[dict[str, Any]]:
+    if not html:
+        return []
+    seen: set[str] = set()
+    candidates: list[dict[str, Any]] = []
+    for path, slug, raw_anchor in re.findall(href_regex, html, flags=re.IGNORECASE | re.DOTALL):
+        low_slug = slug.lower()
+        if low_slug.isdigit() or len(low_slug) < 5:
+            continue
+        full_url = f"{base_url}{path}"
+        if full_url in seen:
+            continue
+        seen.add(full_url)
+        slug_norm = low_slug.replace("-", " ")
+        anchor_text = _strip_html(raw_anchor)
+        haystack = f"{slug_norm} {anchor_text}".lower()
+        hit_score = sum(
+            20 for tok in tokens
+            if len(tok.replace("'", "")[:6]) >= 3 and tok.replace("'", "")[:6] in haystack
+        )
+        if hit_score >= 20:
+            title = anchor_text if len(anchor_text) >= 6 else f"{source_name}: {slug_norm}"
+            candidates.append(
+                {
+                    "title": title,
+                    "snippet": f"{source_name} kirish ballari va ta'lim yo'nalishlari jadvali",
+                    "url": full_url,
+                    "authority_score": hit_score + 25,
+                }
+            )
+    candidates.sort(key=lambda x: x["authority_score"], reverse=True)
+    return candidates[:2]
+
+
+async def _fetch_uz_edu_candidates(session: aiohttp.ClientSession, query: str) -> list[dict[str, Any]]:
+    all_tokens = _extract_query_tokens(query)
+    skip = {"ta'lim", "talim", "yo'nalish", "yo'nalishlari", "yonalish", "yonalishlari", "kirish", "ball", "ballari", "ballar", "kvota", "kvotalar"}
+    tokens = [t for t in all_tokens if t not in skip] or all_tokens
+    search_term = next(
+        (t for t in tokens if len(t) >= 4 and t not in {"xalqaro", "universiteti", "universitetida", "instituti"}),
+        tokens[0] if tokens else "",
+    )
+
+    async def get_infoedu() -> list[dict[str, Any]]:
+        try:
+            async with session.get("https://infoedu.uz/oliygohlar", headers=SEARCH_HEADERS) as resp:
+                if resp.status != 200:
+                    return []
+                raw = (await resp.content.read(450_000)).decode("utf-8", errors="ignore")
+                return _match_portal_slugs(
+                    raw,
+                    r'href="(/oliygoh/([a-z0-9-]+))"[^>]*>(.*?)</a>',
+                    "https://infoedu.uz",
+                    "Infoedu",
+                    tokens,
+                )
+        except Exception:
+            return []
+
+    async def get_oliygoh() -> list[dict[str, Any]]:
+        try:
+            u = f"https://oliygoh.uz/oliygohlar?search={quote_plus(search_term)}"
+            async with session.get(u, headers=SEARCH_HEADERS) as resp:
+                if resp.status != 200:
+                    return []
+                raw = (await resp.content.read(240_000)).decode("utf-8", errors="ignore")
+                return _match_portal_slugs(
+                    raw,
+                    r'href="(/oliygohlar/([a-z0-9-]+))"[^>]*>(.*?)</a>',
+                    "https://oliygoh.uz",
+                    "Oliygoh",
+                    tokens,
+                )
+        except Exception:
+            return []
+
+    res1, res2 = await asyncio.gather(get_infoedu(), get_oliygoh(), return_exceptions=True)
+    out: list[dict[str, Any]] = []
+    if isinstance(res1, list):
+        out.extend(res1)
+    if isinstance(res2, list):
+        out.extend(res2)
+    return out
+
+
 async def _fetch_clean_page_excerpt(session: aiohttp.ClientSession, url: str) -> str:
     try:
         async with session.get(url, headers=SEARCH_HEADERS, allow_redirects=True) as resp:
@@ -449,14 +571,14 @@ async def _fetch_clean_page_excerpt(session: aiohttp.ClientSession, url: str) ->
             ctype = resp.headers.get("Content-Type", "").lower()
             if ctype and "text/html" not in ctype and "text/plain" not in ctype:
                 return ""
-            raw_bytes = await resp.content.read(260_000)
+            raw_bytes = await resp.content.read(360_000)
             html = raw_bytes.decode("utf-8", errors="ignore")
             return _extract_readable_excerpt(html)
     except Exception:
         return ""
 
 
-async def _fetch_ddg_results(session: aiohttp.ClientSession, query: str, limit: int = 7) -> list[dict[str, str]]:
+async def _fetch_ddg_results(session: aiohttp.ClientSession, query: str, limit: int = 8) -> list[dict[str, str]]:
     url = f"https://html.duckduckgo.com/html/?q={quote_plus(query)}"
     try:
         async with session.get(url, headers=SEARCH_HEADERS) as resp:
@@ -531,20 +653,24 @@ async def _fetch_wiki_results(
 async def fetch_live_web_results(
     query: str, max_results: int = 5, allow_social_links: bool = False
 ) -> list[dict[str, Any]]:
-    clean = _normalize_uzbek_query(query)[:220]
+    clean = _normalize_uzbek_query(query)[:260]
     if not clean:
         return []
-    timeout = aiohttp.ClientTimeout(total=3.5)
+    keyword_q = _build_search_query(clean)
+    edu_mode = _is_uz_edu_query(clean)
+    timeout = aiohttp.ClientTimeout(total=4.8)
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        ddg_uz, ddg_general, uz_wiki, ru_wiki = await asyncio.gather(
-            asyncio.wait_for(_fetch_ddg_results(session, f"{clean} site:uz", 6), timeout=2.0),
-            asyncio.wait_for(_fetch_ddg_results(session, clean, 6), timeout=2.0),
-            asyncio.wait_for(_fetch_wiki_results(session, "uz", clean, 2), timeout=1.4),
-            asyncio.wait_for(_fetch_wiki_results(session, "ru", clean, 2), timeout=1.4),
+        ddg, edu_items, uz_wiki, ru_wiki = await asyncio.gather(
+            asyncio.wait_for(_fetch_ddg_results(session, keyword_q, 8), timeout=2.4),
+            asyncio.wait_for(_fetch_uz_edu_candidates(session, clean), timeout=2.4)
+            if edu_mode
+            else asyncio.sleep(0, result=[]),
+            asyncio.wait_for(_fetch_wiki_results(session, "uz", keyword_q, 2), timeout=1.5),
+            asyncio.wait_for(_fetch_wiki_results(session, "ru", keyword_q, 2), timeout=1.5),
             return_exceptions=True,
         )
         raw_merged: list[dict[str, Any]] = []
-        for batch in (ddg_uz, ddg_general, uz_wiki, ru_wiki):
+        for batch in (edu_items, ddg, uz_wiki, ru_wiki):
             if isinstance(batch, list):
                 raw_merged.extend(batch)
 
@@ -557,7 +683,7 @@ async def fetch_live_web_results(
                         *(_fetch_clean_page_excerpt(session, item["url"]) for item in ranked[:2]),
                         return_exceptions=True,
                     ),
-                    timeout=1.6,
+                    timeout=2.4,
                 )
                 for idx, excerpt in enumerate(excerpts):
                     if isinstance(excerpt, str) and excerpt:
@@ -612,7 +738,7 @@ async def stream_ai_text_to_telegram(
                 pass
 
     final_text = (
-        accumulated.strip()
+        accumulated.replace("**", "").strip()
         or "Kechirasiz, javob shakllantira olmadim. Savolni boshqacha yozib ko'ring."
     )
     if sources_footer and "http" not in final_text:
@@ -672,17 +798,45 @@ async def stream_gemini_native_answer(
         f"{SYSTEM_PROMPT}\n"
         f"Bugungi sana: {today_iso}.\n"
         "QAT'IY QOIDALAR:\n"
-        "1) Rasmiy va ishonchli manbalarga (.gov.uz, .edu.uz, lex.uz, uzbmb.uz, universitetlar va OAV saytlari) ustuvorlik bering; YouTube/Instagram/eBay kabi saytlarni e'tiborsiz qoldiring.\n"
-        "2) Aniq raqamlar, kirish ballari, yo'nalishlar soni yoki sanalarni taxmin qilmang.\n"
-        f"3) {source_rule}"
+        "1) OTM, yo'nalishlar, kvotalar va kirish ballari bo'yicha rasmiy saytlar (.gov.uz, .edu.uz, uzbmb.uz, mandat.uzbmb.uz, universitet .uz saytlari) HAMDA ishonchli O'zbekiston ta'lim bazalari (oliygoh.uz, infoedu.uz, abituriyent.info, abt.uz) ma'lumotlaridan foydalaning; YouTube/Instagram/eBay kabi spam saytlarni e'tiborsiz qoldiring.\n"
+        "2) Xotiradan raqam to'qimang, ammo qidiruvda yoki berilgan OTM jadvalida topilgan barcha yo'nalishlar, o'rinlar soni hamda grant/kontrakt ballarini o'quv yili bilan to'liq ko'rsating — 'ma'lumotga ega emasman' deb rad etmang.\n"
+        "3) Telegram uchun toza oddiy matn ishlating (`•` ro'yxatlar), ** yoki ## belgilarini UMUMAN ishlatmang.\n"
+        f"4) {source_rule}"
     )
+
+    edu_results: list[dict[str, Any]] = []
+    if not media_b64 and ENABLE_WEB_SEARCH and _is_uz_edu_query(user_text):
+        try:
+            edu_results = await fetch_live_web_results(
+                user_text, max_results=3, allow_social_links=include_sources
+            )
+        except Exception:
+            edu_results = []
+
+    enriched_user_text = user_text
+    if edu_results:
+        ctx_lines = [f"=== JONLI OTM VA KIRISH BALLARI MA'LUMOTLARI (Sana: {today_iso}) ==="]
+        for idx, item in enumerate(edu_results, start=1):
+            ctx_lines.append(f"{idx}. {item['title']} [{item.get('domain', '')}]")
+            if item.get("snippet"):
+                ctx_lines.append(f"   Qisqacha: {item['snippet']}")
+            if item.get("page_excerpt"):
+                ctx_lines.append(f"   Sahifa matni: {item['page_excerpt']}")
+            if include_sources:
+                ctx_lines.append(f"   Manba URL: {item['url']}")
+        ctx_lines.append("=== MA'LUMOTLAR TUGADI ===")
+        ctx_lines.append(
+            "Yuqoridagi jadvallar va Google qidiruv ma'lumotlariga tayangan holda BARCHA ta'lim yo'nalishlari hamda grant/kontrakt kirish ballarini to'liq va tushunarli javob qilib bering.\n"
+            f"Foydalanuvchi savoli: {user_text}"
+        )
+        enriched_user_text = "\n".join(ctx_lines)
 
     contents: list[dict[str, Any]] = []
     for item in history.get(chat_key)[-10:]:
         role = "model" if item["role"] == "assistant" else "user"
         contents.append({"role": role, "parts": [{"text": item["content"][:1800]}]})
 
-    current_parts: list[dict[str, Any]] = [{"text": user_text}]
+    current_parts: list[dict[str, Any]] = [{"text": enriched_user_text}]
     if media_b64 and media_mime:
         current_parts.append({"inline_data": {"mime_type": media_mime, "data": media_b64}})
     contents.append({"role": "user", "parts": current_parts})
@@ -737,15 +891,17 @@ async def stream_gemini_native_answer(
                                 title = str(web_obj.get("title", "")).strip() or "Rasmiy manba"
                                 grounding_links.append((title, uri))
 
-    footer = ""
+    footer_items = grounding_links[:4] or [
+        (item["title"], item["url"]) for item in edu_results[:4]
+    ]
     return await stream_ai_text_to_telegram(
         gemini_deltas(),
         context=context,
         source_message=source_message,
         sources_footer=(
-            ("\n\n🔎 Rasmiy manbalar:\n" + "\n".join(f"• {t} — {u}" for t, u in grounding_links[:4]))
-            if (include_sources and grounding_links)
-            else footer
+            ("\n\n🔎 Rasmiy manbalar:\n" + "\n".join(f"• {t} — {u}" for t, u in footer_items))
+            if (include_sources and footer_items)
+            else ""
         ),
     )
 
@@ -796,8 +952,8 @@ async def stream_ai_answer(
         f"{SYSTEM_PROMPT}\n"
         f"Bugungi sana: {today_iso}.\n"
         "QAT'IY QOIDALAR:\n"
-        "1) Aniq raqamlar, kirish ballari, yo'nalishlar soni, narxlar yoki sanalarni "
-        "hech qachon taxmin qilmang va o'ylab topmang. Agar aniq ma'lumot qidiruv natijasida topilmasa, buni ochiq ayting.\n"
+        "1) Xotiradan raqam, kirish ballari, yo'nalishlar soni, narx yoki sanalarni o'ylab topmang. Lekin qidiruv natijasida keltirilgan barcha yo'nalishlar, kvotalar va grant/kontrakt ballarini o'quv yili bilan to'liq taqdim eting.\n"
+        "2) Telegram uchun oddiy toza matn ishlating (`•` ro'yxatlar), ** yoki ## belgilarini UMUMAN yozmang.\n"
         f"{source_rule}"
     )
     messages: list[dict[str, Any]] = [{"role": "system", "content": system_content}]
@@ -835,7 +991,7 @@ async def stream_ai_answer(
                 search_lines.append(f"   Manba URL: {item['url']}")
         search_lines.append("=== QIDIRUV NATIJALARI TUGADI ===")
         search_lines.append(
-            "Faqat yuqoridagi rasmiy/ishonchli natijalarga tayanib batafsil javob bering; topilmagan raqam yoki ballni taxmin qilmang.\n"
+            "Yuqoridagi sahifa matnlari va jadvallaridagi BARCHA yo'nalish nomlari, o'rinlar soni hamda grant/kontrakt kirish ballarini o'quv yili bilan to'liq taqdim eting; topilgan ma'lumotni rad etmang.\n"
             + (
                 "Foydalanuvchi havola so'ragani uchun kerakli rasmiy havolani keltiring.\n"
                 if include_sources

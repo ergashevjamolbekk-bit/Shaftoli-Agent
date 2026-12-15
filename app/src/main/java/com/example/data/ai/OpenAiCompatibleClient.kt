@@ -280,6 +280,12 @@ class OpenAiCompatibleClient(
             )
         }
 
+        val preloadedEduReport = if (imageBytes == null && webSearchClient.isUzbekEducationQuery(userText)) {
+            runCatching { webSearchClient.searchUzbekEducationDirect(userText) }.getOrNull()
+        } else {
+            null
+        }
+
         val currentParts = JSONArray().apply {
             val mime = imageMimeType?.takeIf {
                 it.startsWith("image/") || it.startsWith("audio/") || it.startsWith("video/")
@@ -291,6 +297,8 @@ class OpenAiCompatibleClient(
                 } else {
                     userText.ifBlank { "Ushbu rasmni batafsil tahlil qilib tushuntirib ber." }
                 }
+            } else if (preloadedEduReport?.isNotEmpty == true) {
+                "${webSearchClient.formatPromptContext(preloadedEduReport)}\n\nFoydalanuvchi savoli: ${userText.take(3000)}"
             } else {
                 userText.take(3500)
             }

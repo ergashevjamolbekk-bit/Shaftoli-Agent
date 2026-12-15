@@ -117,4 +117,58 @@ class WebSearchGroundingTest {
         assertEquals("Ipak yo'li universiteti ta'lim yo'nalishlari", parsed[0].title)
         assertTrue(parsed[0].snippet.contains("20 dan ortiq"))
     }
+
+    @Test
+    fun `buildSearchQuery and isUzbekEducationQuery strip filler words and identify OTM queries`() {
+        val raw = "Samarqand shahridagi \"Ipak yo'li\" turizm va madaniy meros xalqaro universitetida nechta va qanday ta'lim yo'nalishlari mavjud? Ushbu ta'lim yo'nalishlari kirish ballari qancha?"
+        assertTrue(client.isUzbekEducationQuery(raw))
+        assertFalse(client.isUzbekEducationQuery("Bugun ob-havo qanday?"))
+
+        val compact = client.buildSearchQuery(client.normalizeUzbekQuery(raw))
+        assertFalse(compact.contains("shahridagi"))
+        assertFalse(compact.contains("nechta"))
+        assertTrue(compact.contains("Ipak yo'li"))
+        assertTrue(compact.contains("kirish ballari"))
+    }
+
+    @Test
+    fun `matchPortalSlugs matches university slugs and ignores numeric year links`() {
+        val samplePortalHtml = """
+            <div>
+              <a href="/oliygoh/2026">2026 yilgi ballar</a>
+              <a href="/oliygoh/toshkent-axborot-texnologiyalari-universiteti">Toshkent axborot texnologiyalari universiteti</a>
+              <a href="/oliygoh/ipak-yoli-turizm-va-madaniy-meros-xalqaro-universiteti">Ipak yo'li turizm va madaniy meros xalqaro universiteti</a>
+            </div>
+        """.trimIndent()
+        val matched = client.matchPortalSlugs(
+            html = samplePortalHtml,
+            hrefRegex = Regex("""href="(/oliygoh/([a-z0-9-]+))"[^>]*>(.*?)</a>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)),
+            baseUrl = "https://infoedu.uz",
+            sourceName = "Infoedu",
+            tokens = listOf("samarqand", "ipak", "yoli", "turizm", "madaniy", "meros"),
+        )
+        assertEquals(1, matched.size)
+        assertEquals("https://infoedu.uz/oliygoh/ipak-yoli-turizm-va-madaniy-meros-xalqaro-universiteti", matched[0].url)
+    }
+
+    @Test
+    fun `extractReadableExcerptFromHtml prioritizes main section over large header chrome`() {
+        val largeHeader = "<header>${"Menu link ".repeat(200)}</header>"
+        val html = """
+            <html>
+              <body>
+                $largeHeader
+                <main>
+                  <h2>Ipak yo'li universiteti 2026-2027 kirish ballari</h2>
+                  <p>Arxeologiya — Grant: 137.2, Kontrakt: 82.5</p>
+                  <p>Turizm va mehmondo'stlik — Grant: 158.9, Kontrakt: 112.4</p>
+                </main>
+              </body>
+            </html>
+        """.trimIndent()
+        val excerpt = client.extractReadableExcerptFromHtml(html)
+        assertFalse(excerpt.contains("Menu link"))
+        assertTrue(excerpt.contains("137.2"))
+        assertTrue(excerpt.contains("158.9"))
+    }
 }

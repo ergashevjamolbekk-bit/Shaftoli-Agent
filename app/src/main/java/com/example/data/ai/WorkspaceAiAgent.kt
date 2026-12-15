@@ -129,7 +129,7 @@ class WorkspaceAiAgent {
                 appendLine("- NEVER invent personal emails, files, folders, contacts, calendar events, or weather figures. Only cite personal data provided in tool context or attached files.")
                 appendLine("- NEVER guess or fabricate numbers, university department counts, admission passing scores (kirish ballari), prices, legal rules, dates, or statistics.")
                 if (enableGoogleSearch) {
-                    appendLine("- Google Search grounding is ENABLED. Whenever the user asks about real-world facts, universities, admission/passing scores (kirish ballari), departments, prices, news, rules, or current events, ALWAYS run Google Search prioritizing official sources (.gov.uz, .edu.uz, lex.uz, uzbmb.uz, official university .uz sites, .gov, .edu) and ignore social media/shopping spam. If exact current-year figures are missing from official results, state which year's data was found instead of guessing.")
+                    appendLine("- Google Search grounding is ENABLED. Whenever the user asks about real-world facts, universities, major counts, admission passing scores (kirish ballari), quotas, prices, news, rules, or current events, ALWAYS run Google Search prioritizing official sources (.gov.uz, .edu.uz, lex.uz, uzbmb.uz, mandat.uzbmb.uz, official university .uz sites) AND trusted Uzbekistan education portals (oliygoh.uz, infoedu.uz, abituriyent.info, abt.uz) while ignoring social media/shopping spam. Present complete verified major lists, quotas, and grant/contract passing scores along with the academic year rather than refusing.")
                 }
                 if (includeSources) {
                     appendLine("- The user asked for sources/links: include concise official source links in your reply.")
@@ -512,6 +512,11 @@ class WorkspaceAiAgent {
     ): Flow<String> = flow {
         val useGoogleSearch = toolContext.isNullOrBlank()
         val includeSources = webSearchClient.userRequestedSources(userPrompt)
+        val eduReport = if (useGoogleSearch && webSearchClient.isUzbekEducationQuery(userPrompt)) {
+            runCatching { webSearchClient.searchUzbekEducationDirect(userPrompt) }.getOrNull()
+        } else {
+            null
+        }
         val primary = createChatModel(
             PRIMARY_MODEL,
             ThinkingLevel.LOW,
@@ -538,6 +543,9 @@ class WorkspaceAiAgent {
                 append("=== LIVE WORKSPACE & WEATHER DATA ===\n")
                 append(toolContext)
                 append("\n=== END DATA ===\n\n")
+            } else if (eduReport?.isNotEmpty == true) {
+                append(webSearchClient.formatPromptContext(eduReport))
+                append("\n\n")
             }
             append("User request: ")
             append(userPrompt)
@@ -564,6 +572,9 @@ class WorkspaceAiAgent {
         val footer = formatGroundingFooter(sources, includeSources = includeSources)
         if (footer.isNotBlank() && "http" !in accumulated.toString()) {
             accumulated.append(footer)
+            emit(accumulated.toString())
+        } else if (includeSources && eduReport?.isNotEmpty == true && "http" !in accumulated.toString()) {
+            accumulated.append(webSearchClient.formatSourcesFooter(eduReport))
             emit(accumulated.toString())
         }
     }
@@ -896,23 +907,28 @@ class WorkspaceAiAgent {
             }
             appendLine(
                 buildString {
-                    appendLine("\nStrict Accuracy Rules:")
+                    appendLine("\nStrict Accuracy & Completeness Rules:")
                     appendLine("- Reply in the exact same language as the user's message (default ${languageDisplayName(languageCode)}; fluent in Uzbek Latin/Cyrillic, Russian, English).")
-                    appendLine("- You have live Google Search enabled. Whenever the user asks about universities, major counts, admission scores (kirish ballari), prices, laws, dates, news, or real-world facts, ALWAYS search official sources first (.gov.uz, .edu.uz, lex.uz, uzbmb.uz, official .uz university sites, .gov, .edu) and ignore social media spam (YouTube, Instagram, TikTok, eBay).")
-                    appendLine("- NEVER guess or fabricate numbers, passing scores, quotas, lists, or dates. If exact current-year figures are not found in official results, clearly state which year's data was found or what could not be verified.")
+                    appendLine("- You have live Google Search enabled. When the user asks about universities, major counts, admission passing scores (kirish ballari), quotas, prices, laws, dates, news, or facts, ALWAYS search and present complete verified numbers and lists (including grant and contract scores per major and the academic year). For Uzbekistan OTM queries, search both official portals (uzbmb.uz, mandat.uzbmb.uz, edu.uz, university .uz sites) AND verified education portals (oliygoh.uz, infoedu.uz, abituriyent.info, abt.uz). Ignore social/video/shopping spam.")
+                    appendLine("- Never invent numbers from memory, but NEVER refuse with 'ma'lumotga ega emasman' when search or provided live OTM context contains verified tables or recent-year figures.")
                     if (includeSources) {
-                        appendLine("- The user asked for sources/links: include concise official links.")
+                        appendLine("- The user asked for sources/links: include concise source links.")
                     } else {
                         appendLine("- NEVER include website URLs, links (http...), or a 'Manbalar:' section unless the user explicitly asks for sources or links.")
                     }
-                    append("- Use clean plain-text formatting for Telegram (simple `•` bullets and short paragraphs).")
+                    append("- Use clean plain-text formatting for Telegram: use `•` bullets and numbered lists, and DO NOT use Markdown `**` or `##` symbols.")
                 }
             )
         }
 
         val isFactualQuery = webSearchClient.needsWebSearch(incomingText)
+        val eduReport = if (webSearchClient.isUzbekEducationQuery(incomingText)) {
+            runCatching { webSearchClient.searchUzbekEducationDirect(incomingText) }.getOrNull()
+        } else {
+            null
+        }
         val fastPrimary = if (isFactualQuery) {
-            createTelegramModel(FLASH_MODEL, ThinkingLevel.MINIMAL, sysPrompt, enableGoogleSearch = true)
+            createTelegramModel(FLASH_MODEL, ThinkingLevel.LOW, sysPrompt, enableGoogleSearch = true)
         } else {
             createTelegramModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL, sysPrompt, enableGoogleSearch = false)
         }
@@ -924,8 +940,13 @@ class WorkspaceAiAgent {
                 text(text.take(1800))
             }
         }
+        val enrichedPromptText = if (eduReport?.isNotEmpty == true) {
+            "${webSearchClient.formatPromptContext(eduReport)}\n\nFoydalanuvchi savoli: ${incomingText.take(3000)}"
+        } else {
+            incomingText.take(3500)
+        }
         val promptContent = content("user") {
-            text(incomingText.take(3500))
+            text(enrichedPromptText)
         }
 
         val finalReply = collectStreamWithFastFailover(
@@ -933,7 +954,7 @@ class WorkspaceAiAgent {
             fallback = flashFallback,
             historyContents = historyContents,
             promptContent = promptContent,
-            firstTokenTimeoutMs = if (isFactualQuery) 6_500L else 3_500L,
+            firstTokenTimeoutMs = if (isFactualQuery) 11_000L else 4_000L,
             noSearchFallback = noSearchFallback,
             rawUserPrompt = incomingText,
             includeSources = includeSources,
@@ -941,6 +962,8 @@ class WorkspaceAiAgent {
         )
         if (finalReply.isBlank()) {
             send("Kechirasiz, javob shakllantira olmadim. Savolni boshqacha yozib ko'ring.")
+        } else if (includeSources && eduReport?.isNotEmpty == true && "http" !in finalReply) {
+            send(finalReply + webSearchClient.formatSourcesFooter(eduReport))
         }
     }
 

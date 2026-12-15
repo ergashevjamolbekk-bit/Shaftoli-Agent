@@ -629,7 +629,7 @@ object TelegramBotController {
                     appendLine("Foydalanuvchi: '${item.senderName}'.")
                 }
                 appendLine(
-                    "Sizda jonli Google Qidiruv (google_search) mavjud. Aniq faktlar, universitet yo'nalishlari, kirish ballari, narxlar, qonunlar yoki yangiliklar so'ralganda Google Qidiruvdan rasmiy manbalarga (.gov.uz, .edu.uz, lex.uz, uzbmb.uz, rasmiy .uz saytlar) ustuvorlik berib javob bering. Aniq raqam topilmasa, taxmin qilmang. Foydalanuvchi havola yoki manba so'ramasa, veb-sayt linklarini yozmang."
+                    "Sizda jonli Google Qidiruv (google_search) mavjud. Aniq faktlar, universitet yo'nalishlari, kirish ballari, narxlar, qonunlar yoki yangiliklar so'ralganda Google Qidiruv hamda O'zbekiston ta'lim bazalaridan (uzbmb.uz, mandat.uzbmb.uz, oliygoh.uz, infoedu.uz, abituriyent.info, edu.uz, rasmiy .uz saytlar) foydalaning va topilgan barcha yo'nalishlar hamda grant/kontrakt ballarini o'quv yili bilan to'liq ko'rsating. Javobda ** yoki ## kabi belgilarsiz toza oddiy matn ishlating. Foydalanuvchi havola yoki manba so'ramasa, veb-sayt linklarini yozmang."
                 )
             }
             return openAiClient.streamGeminiNativeWithSearch(
@@ -654,7 +654,7 @@ object TelegramBotController {
                     appendLine("Foydalanuvchi: '${item.senderName}'.")
                 }
                 appendLine(
-                    "Foydalanuvchi qaysi tilda yozsa, o'sha tilda aniq va rostgo'y javob bering. Agar xabarda jonli qidiruv natijalari berilgan bo'lsa, faqat o'sha tasdiqlangan fakt va raqamlarga tayaning; bilmagan aniq raqam, ball yoki sanani taxmin qilmang. Foydalanuvchi manba/link so'ramasa, javobda veb-sayt havolalarini yozmang."
+                    "Foydalanuvchi qaysi tilda yozsa, o'sha tilda aniq va to'liq javob bering. Agar xabarda jonli qidiruv yoki OTM jadvali natijalari berilgan bo'lsa, o'sha barcha tasdiqlangan yo'nalishlar va grant/kontrakt kirish ballarini to'liq keltiring (o'quv yilini ko'rsating). Javobda ** yoki ## kabi belgilarsiz oddiy matn ishlating. Foydalanuvchi manba/link so'ramasa, javobda veb-sayt havolalarini yozmang."
                 )
             }
             return openAiClient.streamChatCompletion(
@@ -968,9 +968,11 @@ object TelegramBotController {
                 }
             }
 
-            val finalReply = latestAccumulated.trim().ifBlank {
-                "Kechirasiz, javob shakllantira olmadim. Savolni boshqacha yozib ko'ring."
-            }
+            val finalReply = sanitizeTelegramPlainText(
+                latestAccumulated.trim().ifBlank {
+                    "Kechirasiz, javob shakllantira olmadim. Savolni boshqacha yozib ko'ring."
+                }
+            )
 
             deliverFinalTelegramReply(
                 token = token,
@@ -1083,6 +1085,13 @@ object TelegramBotController {
                 )
             }
         }
+    }
+
+    private fun sanitizeTelegramPlainText(raw: String): String {
+        return raw
+            .replace("**", "")
+            .replace(Regex("(?m)^#{1,4}\\s+"), "")
+            .trim()
     }
 
     private fun extractTelegramRetryAfterSec(errorMessage: String?): Long {

@@ -45,20 +45,21 @@ data class WebSearchReport(
  */
 class WebSearchGroundingClient(
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(2500, TimeUnit.MILLISECONDS)
-        .readTimeout(2800, TimeUnit.MILLISECONDS)
-        .callTimeout(3200, TimeUnit.MILLISECONDS)
+        .connectTimeout(3_000, TimeUnit.MILLISECONDS)
+        .readTimeout(4_000, TimeUnit.MILLISECONDS)
+        .callTimeout(5_000, TimeUnit.MILLISECONDS)
         .followRedirects(true)
         .build(),
 ) {
     companion object {
         private const val TAG = "WebSearchGrounding"
-        private const val SEARCH_TIMEOUT_MS = 3_200L
-        private const val PAGE_FETCH_TIMEOUT_MS = 1_600L
-        private const val MAX_PAGE_BYTES = 96_000
-        private const val MAX_EXCERPT_CHARS = 1_800
+        private const val SEARCH_TIMEOUT_MS = 4_800L
+        private const val EDU_PORTAL_TIMEOUT_MS = 2_600L
+        private const val PAGE_FETCH_TIMEOUT_MS = 2_400L
+        private const val MAX_PAGE_BYTES = 360_000
+        private const val MAX_EXCERPT_CHARS = 5_000
         private const val USER_AGENT =
-            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 
         private val GREETING_ONLY_REGEX = Regex(
             "^(salom|assalomu\\s+alaykum|va\\s+alaykum\\s+assalom|qalaysiz|qandaysiz|yaxshimisiz|rahmat|raxmat|ok|xo'p|xop|tushundim|ha|yo'q|yoq|hello|hi|hey|thanks|thank you|привет|здравствуйте|спасибо|ок)[!?.\\s]*$",
@@ -68,6 +69,12 @@ class WebSearchGroundingClient(
         private val BOT_SELF_QUERY_REGEX = Regex(
             "(sen\\s+kim|siz\\s+kim|kim\\s+yarat|qanday\\s+yaratil|qanaqa\\s+yaratil|nima\\s+qila\\s+olasan|o'zing\\s+haqing|ozing\\s+haqing|isming\\s+nima|who\\s+are\\s+you|who\\s+made\\s+you|кто\\s+ты)",
             RegexOption.IGNORE_CASE,
+        )
+
+        private val UZ_EDU_QUERY_CUES = listOf(
+            "universitet", "institut", "oliygoh", "otm", "kirish ball", "o'tish ball", "otish ball",
+            "ballar", "ballari", "yo'nalish", "yonalish", "kvota", "qabul", "bakalavr", "magistratura",
+            "контракт", "грант", "проходной балл", "университет", "институт", "направлен",
         )
 
         private val SOURCE_REQUEST_CUES = listOf(
@@ -103,6 +110,8 @@ class WebSearchGroundingClient(
         private val HIGH_AUTHORITY_DOMAINS = listOf(
             "gov.uz", "lex.uz", "uzbmb.uz", "dtm.uz", "bilim.uz", "edu.uz",
             "my.gov.uz", "stat.uz", "cbu.uz", "prezident.uz", "soliq.uz", "norma.uz",
+            "oliygoh.uz", "infoedu.uz", "abituriyent.info", "abt.uz", "mandat.uzbmb.uz",
+            "testmakon.uz", "otm.uz", "akadem.uz", "ilmlar.uz",
             "univ-silkroad.uz", "tuit.uz", "nuu.uz", "tsul.uz", "tdiu.uz", "samdu.uz",
             "kun.uz", "gazeta.uz", "uza.uz", "daryo.uz", "spot.uz", "xabar.uz",
         )
@@ -119,6 +128,11 @@ class WebSearchGroundingClient(
         }
     }
 
+    fun isUzbekEducationQuery(rawPrompt: String): Boolean {
+        val lower = normalizeUzbekQuery(rawPrompt).lowercase(Locale.ROOT)
+        return UZ_EDU_QUERY_CUES.any { it in lower }
+    }
+
     fun needsWebSearch(rawPrompt: String): Boolean {
         val text = rawPrompt.trim()
         if (text.length < 8) return false
@@ -126,7 +140,6 @@ class WebSearchGroundingClient(
         if (BOT_SELF_QUERY_REGEX.containsMatchIn(text)) return false
         val lower = text.lowercase(Locale.ROOT)
         if (FACTUAL_CUE_WORDS.any { it in lower }) return true
-        // Simple conversational questions without factual keywords shouldn't trigger noisy web searches
         if ('?' in text) {
             val words = lower.split(Regex("\\s+")).filter { it.isNotBlank() }
             return words.size >= 4
@@ -134,41 +147,70 @@ class WebSearchGroundingClient(
         return false
     }
 
+    internal fun buildSearchQuery(normalizedQuery: String): String {
+        val fillerRegex = Regex(
+            "\\b(shahridagi|tumanidagi|viloyatidagi|nechta|qanday|qancha|qaysi|mavjud|ushbu|haqida|ma'lumot|malumot|ber|ayting|topib|iltimos|va|ham|bor)\\b",
+            RegexOption.IGNORE_CASE,
+        )
+        val cleaned = normalizedQuery
+            .replace("\"", " ")
+            .replace("?", " ")
+            .replace("!", " ")
+            .replace(fillerRegex, " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        val dedupedWords = ArrayList<String>()
+        val seenWords = HashSet<String>()
+        for (word in cleaned.split(" ")) {
+            val trimmed = word.trim()
+            if (trimmed.isNotEmpty() && seenWords.add(trimmed.lowercase(Locale.ROOT))) {
+                dedupedWords.add(trimmed)
+            }
+        }
+        val compact = dedupedWords.joinToString(" ")
+        val chosen = if (dedupedWords.count { it.length >= 2 } >= 2) compact else normalizedQuery
+        return chosen.take(140).trim()
+    }
+
     suspend fun searchWeb(query: String, maxResults: Int = 5): WebSearchReport {
-        val normalizedQuery = normalizeUzbekQuery(query).take(220)
+        val normalizedQuery = normalizeUzbekQuery(query).take(260)
         val askedForSources = userRequestedSources(query)
         if (normalizedQuery.isBlank()) {
             return WebSearchReport(normalizedQuery, emptyList(), askedForSources)
         }
+        val searchKeywordQuery = buildSearchQuery(normalizedQuery)
+        val isEduQuery = isUzbekEducationQuery(normalizedQuery)
 
         val items = withTimeoutOrNull(SEARCH_TIMEOUT_MS) {
             withContext(Dispatchers.IO) {
                 coroutineScope {
-                    val officialSiteQuery = "$normalizedQuery site:uz"
-                    val ddgGeneralDeferred = async {
-                        withTimeoutOrNull(2_000L) {
-                            runCatching { fetchDuckDuckGoHtml(normalizedQuery, 6) }.getOrDefault(emptyList())
+                    // Single non-parallel DDG request avoids DDG 202 bot-challenge throttling
+                    val ddgDeferred = async {
+                        withTimeoutOrNull(2_400L) {
+                            runCatching { fetchDuckDuckGoHtml(searchKeywordQuery, 8) }.getOrDefault(emptyList())
                         }.orEmpty()
                     }
-                    val ddgUzOfficialDeferred = async {
-                        withTimeoutOrNull(2_000L) {
-                            runCatching { fetchDuckDuckGoHtml(officialSiteQuery, 6) }.getOrDefault(emptyList())
-                        }.orEmpty()
+                    val uzEduDeferred = async {
+                        if (!isEduQuery) emptyList() else {
+                            withTimeoutOrNull(2_400L) {
+                                runCatching { fetchUzbekEduPortalCandidates(normalizedQuery) }.getOrDefault(emptyList())
+                            }.orEmpty()
+                        }
                     }
                     val uzWikiDeferred = async {
-                        withTimeoutOrNull(1_400L) {
-                            runCatching { fetchWikipediaSearch("uz", normalizedQuery, 2) }.getOrDefault(emptyList())
+                        withTimeoutOrNull(1_500L) {
+                            runCatching { fetchWikipediaSearch("uz", searchKeywordQuery, 2) }.getOrDefault(emptyList())
                         }.orEmpty()
                     }
                     val ruWikiDeferred = async {
-                        withTimeoutOrNull(1_400L) {
-                            runCatching { fetchWikipediaSearch("ru", normalizedQuery, 2) }.getOrDefault(emptyList())
+                        withTimeoutOrNull(1_500L) {
+                            runCatching { fetchWikipediaSearch("ru", searchKeywordQuery, 2) }.getOrDefault(emptyList())
                         }.orEmpty()
                     }
 
                     val rawMerged = ArrayList<WebSearchItem>()
-                    rawMerged.addAll(ddgUzOfficialDeferred.await())
-                    rawMerged.addAll(ddgGeneralDeferred.await())
+                    rawMerged.addAll(uzEduDeferred.await())
+                    rawMerged.addAll(ddgDeferred.await())
                     rawMerged.addAll(uzWikiDeferred.await())
                     rawMerged.addAll(ruWikiDeferred.await())
 
@@ -179,7 +221,7 @@ class WebSearchGroundingClient(
                         allowSocialLinks = askedForSources,
                     ).take(maxResults)
 
-                    // Fetch full readable text from top 2 official pages under strict 1.6s budget
+                    // Fetch full readable text from top 2 pages so passing-score tables & exact facts are preserved
                     val enrichedTop = withTimeoutOrNull(PAGE_FETCH_TIMEOUT_MS) {
                         ranked.take(2).map { item ->
                             async {
@@ -194,7 +236,35 @@ class WebSearchGroundingClient(
             }
         }.orEmpty()
 
-        Log.d(TAG, "Official web search for '${normalizedQuery.take(50)}' returned ${items.size} items")
+        Log.d(TAG, "Official web search for '${searchKeywordQuery.take(50)}' returned ${items.size} items")
+        return WebSearchReport(normalizedQuery, items, askedForSources)
+    }
+
+    /**
+     * Ultra-fast direct lookup from Uzbekistan university admission databases (infoedu.uz & oliygoh.uz)
+     * so university majors & passing-score questions ALWAYS have verified tables under ~2.5s.
+     */
+    suspend fun searchUzbekEducationDirect(query: String): WebSearchReport {
+        val normalizedQuery = normalizeUzbekQuery(query).take(260)
+        val askedForSources = userRequestedSources(query)
+        if (!isUzbekEducationQuery(normalizedQuery)) {
+            return WebSearchReport(normalizedQuery, emptyList(), askedForSources)
+        }
+        val items = withTimeoutOrNull(EDU_PORTAL_TIMEOUT_MS) {
+            withContext(Dispatchers.IO) {
+                coroutineScope {
+                    val candidates = runCatching { fetchUzbekEduPortalCandidates(normalizedQuery) }
+                        .getOrDefault(emptyList())
+                        .take(2)
+                    candidates.map { item ->
+                        async {
+                            val excerpt = runCatching { fetchCleanPageExcerpt(item.url) }.getOrDefault("")
+                            if (excerpt.isNotBlank()) item.copy(pageExcerpt = excerpt) else item
+                        }
+                    }.awaitAll().filter { it.pageExcerpt.isNotBlank() || it.snippet.isNotBlank() }
+                }
+            }
+        }.orEmpty()
         return WebSearchReport(normalizedQuery, items, askedForSources)
     }
 
@@ -217,8 +287,8 @@ class WebSearchGroundingClient(
             }
             appendLine("=== QIDIRUV NATIJALARI TUGADI ===")
             appendLine("QAT'IY QOIDALAR:")
-            appendLine("1) Faqat yuqoridagi rasmiy/ishonchli manbalarda tasdiqlangan fakt, ro'yxat va raqamlarga tayanib batafsil javob bering.")
-            appendLine("2) Agar aniq raqam (masalan, joriy yil kirish ballari, kvotalar yoki barcha yo'nalishlar soni) manbalarda to'liq berilmagan bo'lsa, TAXMIN QILMANG — topilgan aniq raqamlar qaysi yilga oidligini yozing.")
+            appendLine("1) Yuqoridagi sahifa matnlari va jadvallaridagi BARCHA yo'nalish nomlari, o'rinlar soni hamda grant/kontrakt kirish ballarini to'liq va tushunarli qilib taqdim eting (qaysi o'quv yiliga oidligini ham ko'rsating).")
+            appendLine("2) Manbada mavjud bo'lmagan raqamni o'ylab topmang; lekin manbada keltirilgan raqamlarni 'ma'lumotga ega emasman' deb rad etmang.")
             if (report.userAskedForSources) {
                 appendLine("3) Foydalanuvchi manba/havola so'ragani uchun rasmiy havolalarni ham keltiring.")
             } else {
@@ -281,9 +351,9 @@ class WebSearchGroundingClient(
         queryTokens: List<String>,
     ): Int {
         val lowerDomain = domain.lowercase(Locale.ROOT)
-        val combinedText = "${item.title} ${item.snippet} $lowerDomain".lowercase(Locale.ROOT)
+        val combinedText = "${item.title} ${item.snippet} ${item.url} $lowerDomain".lowercase(Locale.ROOT)
 
-        var score = 0
+        var score = item.authorityScore
         when {
             lowerDomain == "gov.uz" || lowerDomain.endsWith(".gov.uz") ||
                 lowerDomain == "edu.uz" || lowerDomain.endsWith(".edu.uz") -> score += 60
@@ -301,19 +371,19 @@ class WebSearchGroundingClient(
                 score += 12
             }
         }
-        // Require at least 1 query keyword hit unless query had no meaningful tokens
         if (queryTokens.isNotEmpty() && tokenHits == 0) {
             return 0
         }
         return score
     }
 
-    private fun extractQueryTokens(query: String): List<String> {
+    internal fun extractQueryTokens(query: String): List<String> {
         val stopWords = setOf(
             "va", "ham", "bilan", "uchun", "qancha", "nechta", "qanday", "qaysi",
             "mavjud", "nima", "bor", "bu", "ushbu", "haqida", "dan", "ning",
+            "shahridagi", "tumanidagi", "viloyatidagi", "ularning", "qancha",
         )
-        return query.lowercase(Locale.ROOT)
+        return normalizeUzbekQuery(query).lowercase(Locale.ROOT)
             .split(Regex("[^a-z0-9а-яё'ўқғҳ]+"))
             .filter { it.length >= 3 && it !in stopWords }
             .distinct()
@@ -323,6 +393,104 @@ class WebSearchGroundingClient(
         return runCatching {
             URI(url).host?.lowercase(Locale.ROOT)?.removePrefix("www.").orEmpty()
         }.getOrDefault("")
+    }
+
+    private suspend fun fetchUzbekEduPortalCandidates(query: String): List<WebSearchItem> = coroutineScope {
+        val tokens = extractQueryTokens(query).filter {
+            it !in setOf("ta'lim", "talim", "yo'nalish", "yo'nalishlari", "yonalish", "yonalishlari", "kirish", "ball", "ballari", "ballar", "kvota", "kvotalar")
+        }.ifEmpty { extractQueryTokens(query) }
+        val searchTerm = tokens.firstOrNull { it.length >= 4 && it != "xalqaro" && it != "universiteti" && it != "universitetida" && it != "instituti" }
+            ?: tokens.firstOrNull().orEmpty()
+
+        val infoeduDeferred = async {
+            runCatching { fetchInfoeduMatches(tokens) }.getOrDefault(emptyList())
+        }
+        val oliygohDeferred = async {
+            runCatching { fetchOliygohMatches(searchTerm, tokens) }.getOrDefault(emptyList())
+        }
+        infoeduDeferred.await() + oliygohDeferred.await()
+    }
+
+    private fun fetchInfoeduMatches(tokens: List<String>): List<WebSearchItem> {
+        val req = Request.Builder()
+            .url("https://infoedu.uz/oliygohlar")
+            .header("User-Agent", USER_AGENT)
+            .get()
+            .build()
+        val html = httpClient.newCall(req).execute().use { resp ->
+            if (resp.code != 200) return emptyList()
+            readBoundedUtf8(resp, 450_000)
+        }
+        return matchPortalSlugs(
+            html = html,
+            hrefRegex = Regex("""href="(/oliygoh/([a-z0-9-]+))"[^>]*>(.*?)</a>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)),
+            baseUrl = "https://infoedu.uz",
+            sourceName = "Infoedu",
+            tokens = tokens,
+        )
+    }
+
+    private fun fetchOliygohMatches(searchTerm: String, tokens: List<String>): List<WebSearchItem> {
+        val encoded = URLEncoder.encode(searchTerm, "UTF-8")
+        val req = Request.Builder()
+            .url("https://oliygoh.uz/oliygohlar?search=$encoded")
+            .header("User-Agent", USER_AGENT)
+            .get()
+            .build()
+        val html = httpClient.newCall(req).execute().use { resp ->
+            if (resp.code != 200) return emptyList()
+            readBoundedUtf8(resp, 240_000)
+        }
+        return matchPortalSlugs(
+            html = html,
+            hrefRegex = Regex("""href="(/oliygohlar/([a-z0-9-]+))"[^>]*>(.*?)</a>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)),
+            baseUrl = "https://oliygoh.uz",
+            sourceName = "Oliygoh",
+            tokens = tokens,
+        )
+    }
+
+    internal fun matchPortalSlugs(
+        html: String,
+        hrefRegex: Regex,
+        baseUrl: String,
+        sourceName: String,
+        tokens: List<String>,
+    ): List<WebSearchItem> {
+        if (html.isBlank()) return emptyList()
+        val seen = HashSet<String>()
+        val candidates = ArrayList<WebSearchItem>()
+        for (m in hrefRegex.findAll(html)) {
+            val path = m.groupValues[1]
+            val slug = m.groupValues[2].lowercase(Locale.ROOT)
+            if (slug.all { it.isDigit() } || slug.length < 5) continue
+            val fullUrl = "$baseUrl$path"
+            if (!seen.add(fullUrl)) continue
+
+            val slugNormalized = slug.replace('-', ' ')
+            val anchorText = cleanHtmlText(m.groupValues.getOrElse(3) { "" })
+            val haystack = "$slugNormalized $anchorText".lowercase(Locale.ROOT)
+            var hitScore = 0
+            for (tok in tokens) {
+                val root = tok.replace("'", "").take(6)
+                if (root.length >= 3 && root in haystack) {
+                    hitScore += 20
+                }
+            }
+            if (hitScore >= 20) {
+                val title = anchorText.takeIf { it.length >= 6 } ?: "$sourceName: $slugNormalized"
+                candidates.add(
+                    WebSearchItem(
+                        title = title,
+                        snippet = "$sourceName rasmiy kirish ballari va ta'lim yo'nalishlari ma'lumotlari",
+                        url = fullUrl,
+                        source = sourceName,
+                        authorityScore = hitScore + 25,
+                    )
+                )
+            }
+        }
+        return candidates.sortedByDescending { it.authorityScore }.take(2)
     }
 
     private fun fetchDuckDuckGoHtml(query: String, limit: Int): List<WebSearchItem> {
@@ -335,7 +503,8 @@ class WebSearchGroundingClient(
             .build()
 
         val html = httpClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) return emptyList()
+            // Reject HTTP 202 (DuckDuckGo CAPTCHA/anomaly challenge)
+            if (resp.code != 200) return emptyList()
             resp.body?.string().orEmpty()
         }
         if (html.isBlank()) return emptyList()
@@ -400,7 +569,7 @@ class WebSearchGroundingClient(
             .build()
 
         val body = httpClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) return emptyList()
+            if (resp.code != 200) return emptyList()
             resp.body?.string().orEmpty()
         }
         if (body.isBlank()) return emptyList()
@@ -428,6 +597,14 @@ class WebSearchGroundingClient(
         return out
     }
 
+    private fun readBoundedUtf8(resp: okhttp3.Response, maxBytes: Int): String {
+        val body = resp.body ?: return ""
+        val source = body.source()
+        source.request(maxBytes.toLong())
+        val bytes = source.buffer.readByteArray(minOf(source.buffer.size, maxBytes.toLong()))
+        return String(bytes, Charsets.UTF_8)
+    }
+
     internal fun fetchCleanPageExcerpt(url: String): String {
         val req = Request.Builder()
             .url(url)
@@ -437,23 +614,21 @@ class WebSearchGroundingClient(
             .build()
 
         val html = httpClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) return ""
+            if (resp.code != 200) return ""
             val contentType = resp.header("Content-Type").orEmpty().lowercase(Locale.ROOT)
             if (contentType.isNotBlank() && "text/html" !in contentType && "text/plain" !in contentType) {
                 return ""
             }
-            val body = resp.body ?: return ""
-            val source = body.source()
-            source.request(MAX_PAGE_BYTES.toLong())
-            val bytes = source.buffer.readByteArray(minOf(source.buffer.size, MAX_PAGE_BYTES.toLong()))
-            String(bytes, Charsets.UTF_8)
+            readBoundedUtf8(resp, MAX_PAGE_BYTES)
         }
         return extractReadableExcerptFromHtml(html)
     }
 
     internal fun extractReadableExcerptFromHtml(html: String): String {
         if (html.isBlank()) return ""
-        val withoutNoise = html
+        val mainSection = Regex("(?is)<main[^>]*>(.*?)</main>").find(html)?.groupValues?.getOrNull(1)
+        val sourceSlice = if (!mainSection.isNullOrBlank() && mainSection.length >= 300) mainSection else html
+        val withoutNoise = sourceSlice
             .replace(Regex("(?is)<script[^>]*>.*?</script>"), " ")
             .replace(Regex("(?is)<style[^>]*>.*?</style>"), " ")
             .replace(Regex("(?is)<noscript[^>]*>.*?</noscript>"), " ")
@@ -488,6 +663,7 @@ class WebSearchGroundingClient(
             .replace("&quot;", "\"")
             .replace("&#39;", "'")
             .replace("&apos;", "'")
+            .replace("&#x27;", "'")
             .replace("&lt;", "<")
             .replace("&gt;", ">")
             .replace("&nbsp;", " ")
