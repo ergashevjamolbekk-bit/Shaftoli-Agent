@@ -1,6 +1,8 @@
 package com.example
 
 import com.example.data.ai.WebSearchGroundingClient
+import com.example.data.ai.WebSearchItem
+import com.example.data.ai.WebSearchReport
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -11,10 +13,12 @@ class WebSearchGroundingTest {
     private val client = WebSearchGroundingClient()
 
     @Test
-    fun `needsWebSearch skips pure greetings and accepts factual Uzbek questions`() {
+    fun `needsWebSearch skips greetings and self-referential bot questions while keeping factual queries`() {
         assertFalse(client.needsWebSearch("Salom"))
         assertFalse(client.needsWebSearch("Assalomu alaykum!"))
         assertFalse(client.needsWebSearch("Rahmat"))
+        assertFalse(client.needsWebSearch("Qanday yaratilgansan?"))
+        assertFalse(client.needsWebSearch("Sen kimsan va nima qila olasan?"))
 
         assertTrue(
             client.needsWebSearch(
@@ -22,6 +26,78 @@ class WebSearchGroundingTest {
             )
         )
         assertTrue(client.needsWebSearch("Bugun dollar kursi qancha"))
+    }
+
+    @Test
+    fun `userRequestedSources detects explicit source requests and suppresses unasked links`() {
+        assertFalse(client.userRequestedSources("Samarqand Ipak yo'li universitetida nechta yo'nalish bor?"))
+        assertFalse(client.userRequestedSources("Qanday yaratilgansan?"))
+
+        assertTrue(client.userRequestedSources("Ipak yo'li universiteti rasmiy sayti va manbasini ber"))
+        assertTrue(client.userRequestedSources("Bunga link yoki havola yuboring"))
+        assertTrue(client.userRequestedSources("Qaysi manbalardan olding?"))
+
+        val items = listOf(
+            WebSearchItem(
+                title = "Ipak yo'li universiteti",
+                snippet = "20 ta bakalavr yo'nalishi",
+                url = "https://univ-silkroad.uz/uz",
+                source = "Web",
+            )
+        )
+        val silentReport = WebSearchReport("Ipak yo'li", items, userAskedForSources = false)
+        assertEquals("", client.formatSourcesFooter(silentReport))
+        assertTrue(client.formatPromptContext(silentReport).contains("SO'RAMAGAN"))
+
+        val explicitReport = WebSearchReport("Ipak yo'li manba", items, userAskedForSources = true)
+        assertTrue(client.formatSourcesFooter(explicitReport).contains("https://univ-silkroad.uz/uz"))
+    }
+
+    @Test
+    fun `deduplicateAndRank drops social shopping spam and prioritizes official uz domains`() {
+        val raw = listOf(
+            WebSearchItem("Video dars", "Ipak yo'li", "https://m.youtube.com/watch?v=123", "Web"),
+            WebSearchItem("Reel video", "Ipak yo'li", "https://www.instagram.com/reel/abc", "Web"),
+            WebSearchItem("Botinka", "Ipak yo'li", "https://www.ebay.com/itm/123", "Web"),
+            WebSearchItem("Random blog", "Ipak yo'li universiteti yo'nalishlar", "https://example.org/blog", "Web"),
+            WebSearchItem("Rasmiy sahifa", "Ipak yo'li universiteti yo'nalishlar va kirish", "https://univ-silkroad.uz/qabul", "Web"),
+            WebSearchItem("Oliy ta'lim vazirligi", "Ipak yo'li universiteti kvotalari", "https://edu.uz/uz/news/1", "Web"),
+        )
+
+        val ranked = client.deduplicateAndRank(
+            items = raw,
+            queryTokens = listOf("ipak", "yoli", "universiteti"),
+            allowSocialLinks = false,
+        )
+
+        assertFalse(ranked.any { "youtube" in it.url || "instagram" in it.url || "ebay" in it.url })
+        assertEquals("https://edu.uz/uz/news/1", ranked[0].url)
+        assertEquals("https://univ-silkroad.uz/qabul", ranked[1].url)
+    }
+
+    @Test
+    fun `extractReadableExcerptFromHtml removes scripts navs footers and keeps content`() {
+        val html = """
+            <html>
+              <head><style>.nav{color:red}</style><script>alert(1)</script></head>
+              <body>
+                <nav>Home | Menu | Login</nav>
+                <main>
+                  <h1>Bakalavriat yo'nalishlari</h1>
+                  <p>1. Turizm va mehmondo'stlik — 145.6 ball</p>
+                  <p>2. Madaniy meros — 132.4 ball</p>
+                </main>
+                <footer>Copyright 2026</footer>
+              </body>
+            </html>
+        """.trimIndent()
+
+        val excerpt = client.extractReadableExcerptFromHtml(html)
+        assertFalse(excerpt.contains("alert(1)"))
+        assertFalse(excerpt.contains("Home | Menu"))
+        assertFalse(excerpt.contains("Copyright 2026"))
+        assertTrue(excerpt.contains("Bakalavriat yo'nalishlari"))
+        assertTrue(excerpt.contains("145.6 ball"))
     }
 
     @Test

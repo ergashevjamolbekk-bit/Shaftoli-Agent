@@ -8,7 +8,7 @@ Qo'llab-quvvatlaydi:
   * Webhook rejimi (WEBHOOK_URL berilsa) yoki 24/7 Long-Polling rejimi
   * Shaxsiy chatlar, Guruhlar va Telegram Business (business_message)
   * Tezkor jonli yozish (SSE streaming + xabarni real vaqtda tahrirlash)
-  * Rasmlarni tahlil qilish (Vision: ChatGPT / Gemini / OpenRouter)
+  * Rasmlar va ovozli xabarlarni (voice/audio/video_note) tahlil qilish
   * Har bir chat uchun diskda saqlanadigan suhbat tarixi (data/history.json)
 """
 
@@ -60,7 +60,7 @@ SYSTEM_PROMPT = os.getenv(
     (
         "Siz foydalanuvchilarga yordam beradigan tezkor, aqlli va xushmuomala "
         "assistentsiz. Foydalanuvchi qaysi tilda yozsa, o'sha tilda javob bering. "
-        "Javoblaringiz aniq, foydali va qisqa bo'lsin. Bilmasangiz, to'g'ridan-to'g'ri "
+        "Javoblaringiz aniq, foydali va batafsil bo'lsin. Bilmasangiz, to'g'ridan-to'g'ri "
         "ayting — hech qachon ma'lumotni o'ylab topmang."
     ),
 ).strip()
@@ -85,6 +85,7 @@ WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
 TELEGRAM_MSG_LIMIT = 4000
 STREAM_EDIT_INTERVAL_SEC = 0.75
 MIN_FIRST_STREAM_CHARS = 24
+MAX_EXCERPT_CHARS = 2200
 
 logging.basicConfig(
     format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
@@ -250,26 +251,160 @@ GREETING_ONLY_RE = re.compile(
     r"привет|здравствуйте|спасибо|ок)[!?. \t]*$",
     re.IGNORECASE,
 )
-FACTUAL_CUE_WORDS = (
-    "nechta", "qancha", "qanday", "qaysi", "qachon", "qayerda", "kim", "nima",
-    "ball", "ballar", "kirish", "kvota", "yo'nalish", "yonalish", "universitet",
-    "institut", "narx", "kurs", "dollar", "valyuta", "ob-havo", "harorat",
-    "yangilik", "qonun", "modda", "qaror", "statistika", "manzil", "telefon",
-    "сколько", "какой", "какие", "когда", "где", "университет", "балл",
-    "what", "how many", "which", "score", "admission", "university", "price",
+BOT_SELF_QUERY_RE = re.compile(
+    r"(sen\s+kim|siz\s+kim|kim\s+yarat|qanday\s+yaratil|qanaqa\s+yaratil|"
+    r"nima\s+qila\s+olasan|o'zing\s+haqing|ozing\s+haqing|isming\s+nima|"
+    r"who\s+are\s+you|who\s+made\s+you|кто\s+ты)",
+    re.IGNORECASE,
 )
+SOURCE_REQUEST_CUES = (
+    "manba", "manbalar", "manbasi", "manbasini", "havola", "link", "ssilka", "url",
+    "sayt", "sayti", "saytini", "rasmiy sayt", "qayerdan olding", "qayerdan",
+    "источник", "ссылк", "сайт", "source", "sources", "reference", "website",
+)
+FACTUAL_CUE_WORDS = (
+    "nechta", "qancha", "qaysi", "qachon", "qayerda", "kim",
+    "ball", "ballar", "kirish", "kvota", "yo'nalish", "yonalish", "fakultet",
+    "universitet", "institut", "oliygoh", "ta'lim", "talim", "kontrakt",
+    "narx", "kurs", "dollar", "valyuta", "ob-havo", "harorat",
+    "yangilik", "qonun", "modda", "qaror", "farmon", "kodeks",
+    "statistika", "manzil", "telefon", "jadval", "reys", "poezd", "samolyot",
+    "chempion", "natija", "prezident", "vazirlik", "hokimiyat",
+    "сколько", "какой", "какие", "когда", "где", "университет",
+    "проходной", "балл", "курс", "цена", "закон",
+    "how many", "which", "score", "admission", "university", "price", "news",
+)
+JUNK_DOMAINS = {
+    "youtube.com", "m.youtube.com", "youtu.be",
+    "instagram.com", "www.instagram.com",
+    "tiktok.com", "www.tiktok.com",
+    "facebook.com", "m.facebook.com", "fb.com",
+    "ebay.com", "www.ebay.com",
+    "aliexpress.com", "www.aliexpress.com",
+    "amazon.com", "www.amazon.com",
+    "pinterest.com", "ok.ru", "vk.com", "rutube.ru",
+}
+HIGH_AUTHORITY_DOMAINS = (
+    "gov.uz", "lex.uz", "uzbmb.uz", "dtm.uz", "bilim.uz", "edu.uz",
+    "my.gov.uz", "stat.uz", "cbu.uz", "prezident.uz", "soliq.uz", "norma.uz",
+    "univ-silkroad.uz", "tuit.uz", "nuu.uz", "tsul.uz", "tdiu.uz", "samdu.uz",
+    "kun.uz", "gazeta.uz", "uza.uz", "daryo.uz", "spot.uz", "xabar.uz",
+)
+STOP_WORDS = {
+    "va", "ham", "bilan", "uchun", "qancha", "nechta", "qanday", "qaysi",
+    "mavjud", "nima", "bor", "bu", "ushbu", "haqida", "dan", "ning",
+}
+SEARCH_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+    "Accept-Language": "uz-UZ,uz;q=0.9,ru;q=0.8,en;q=0.7",
+}
+
+
+def user_requested_sources(prompt: str) -> bool:
+    lower = prompt.lower()
+    for cue in SOURCE_REQUEST_CUES:
+        if cue in ("url", "link", "sayt"):
+            if re.search(rf"\b{re.escape(cue)}\b", lower):
+                return True
+        elif cue in lower:
+            return True
+    return False
 
 
 def needs_web_search(prompt: str) -> bool:
     clean = prompt.strip()
-    if len(clean) < 6 or GREETING_ONLY_RE.match(clean):
+    if len(clean) < 8 or GREETING_ONLY_RE.match(clean):
         return False
-    if "?" in clean:
-        return True
+    if BOT_SELF_QUERY_RE.search(clean):
+        return False
     lower = clean.lower()
     if any(cue in lower for cue in FACTUAL_CUE_WORDS):
         return True
-    return len(clean.split()) >= 4
+    if "?" in clean:
+        return len(clean.split()) >= 4
+    return False
+
+
+def _normalize_uzbek_query(raw: str) -> str:
+    return re.sub(
+        r"\s+",
+        " ",
+        raw.replace("ʻ", "'").replace("ʼ", "'").replace("’", "'").replace("‘", "'").replace("`", "'"),
+    ).strip()
+
+
+def _extract_domain(url: str) -> str:
+    try:
+        host = urlparse(url).hostname or ""
+        return host.lower().removeprefix("www.")
+    except Exception:
+        return ""
+
+
+def _is_junk_domain(domain: str) -> bool:
+    lower = domain.lower()
+    return any(lower == junk or lower.endswith(f".{junk}") for junk in JUNK_DOMAINS)
+
+
+def _extract_query_tokens(query: str) -> list[str]:
+    parts = re.split(r"[^a-z0-9а-яё'ўқғҳ]+", query.lower())
+    seen: list[str] = []
+    for part in parts:
+        if len(part) >= 3 and part not in STOP_WORDS and part not in seen:
+            seen.append(part)
+    return seen
+
+
+def _compute_authority_and_relevance_score(
+    item: dict[str, Any], domain: str, query_tokens: list[str]
+) -> int:
+    lower_domain = domain.lower()
+    combined = f"{item.get('title', '')} {item.get('snippet', '')} {lower_domain}".lower()
+
+    if lower_domain in ("gov.uz", "edu.uz") or lower_domain.endswith((".gov.uz", ".edu.uz")):
+        score = 60
+    elif any(lower_domain == d or lower_domain.endswith(f".{d}") for d in HIGH_AUTHORITY_DOMAINS):
+        score = 50
+    elif lower_domain.endswith(".uz"):
+        score = 35
+    elif lower_domain.endswith((".gov", ".edu")):
+        score = 30
+    elif "wikipedia.org" in lower_domain:
+        score = 20
+    else:
+        score = 5
+
+    hits = 0
+    for tok in query_tokens:
+        if tok in combined:
+            hits += 1
+            score += 12
+    if query_tokens and hits == 0:
+        return 0
+    return score
+
+
+def _deduplicate_and_rank(
+    items: list[dict[str, Any]], query_tokens: list[str], allow_social_links: bool = False
+) -> list[dict[str, Any]]:
+    seen_urls: set[str] = set()
+    scored: list[dict[str, Any]] = []
+    for item in items:
+        norm = str(item.get("url", "")).rstrip("/")
+        if not norm or norm in seen_urls:
+            continue
+        seen_urls.add(norm)
+        domain = _extract_domain(norm)
+        if not domain:
+            continue
+        if not allow_social_links and _is_junk_domain(domain):
+            continue
+        score = _compute_authority_and_relevance_score(item, domain, query_tokens)
+        if score <= 0:
+            continue
+        scored.append({**item, "url": norm, "domain": domain, "authority_score": score})
+    scored.sort(key=lambda x: x["authority_score"], reverse=True)
+    return scored
 
 
 def _strip_html(raw: str) -> str:
@@ -277,14 +412,53 @@ def _strip_html(raw: str) -> str:
     return re.sub(r"\s+", " ", html_lib.unescape(text)).strip()
 
 
-async def _fetch_ddg_results(session: aiohttp.ClientSession, query: str, limit: int = 5) -> list[dict[str, str]]:
-    url = f"https://html.duckduckgo.com/html/?q={quote_plus(query)}"
-    headers = {
-        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-        "Accept-Language": "uz-UZ,uz;q=0.9,ru;q=0.8,en;q=0.7",
-    }
+def _extract_readable_excerpt(html: str) -> str:
+    if not html:
+        return ""
+    without_noise = re.sub(
+        r"<(script|style|noscript|nav|header|footer|svg)[^>]*>.*?</\1>",
+        " ",
+        html,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    without_noise = re.sub(
+        r"<(br|p|div|li|tr|h[1-6])[^>]*>",
+        "\n",
+        without_noise,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(r"<[^>]+>", " ", without_noise)
+    text = html_lib.unescape(text)
+    text = re.sub(r"[ \t\r]+", " ", text)
+    text = re.sub(r"\n[ \t]*", "\n", text)
+    text = re.sub(r"\n{2,}", "\n", text).strip()
+    if len(text) <= MAX_EXCERPT_CHARS:
+        return text
+    cut = text[:MAX_EXCERPT_CHARS]
+    if "\n" in cut:
+        cut = cut.rsplit("\n", 1)[0]
+    return cut.strip()
+
+
+async def _fetch_clean_page_excerpt(session: aiohttp.ClientSession, url: str) -> str:
     try:
-        async with session.get(url, headers=headers) as resp:
+        async with session.get(url, headers=SEARCH_HEADERS, allow_redirects=True) as resp:
+            if resp.status != 200:
+                return ""
+            ctype = resp.headers.get("Content-Type", "").lower()
+            if ctype and "text/html" not in ctype and "text/plain" not in ctype:
+                return ""
+            raw_bytes = await resp.content.read(260_000)
+            html = raw_bytes.decode("utf-8", errors="ignore")
+            return _extract_readable_excerpt(html)
+    except Exception:
+        return ""
+
+
+async def _fetch_ddg_results(session: aiohttp.ClientSession, query: str, limit: int = 7) -> list[dict[str, str]]:
+    url = f"https://html.duckduckgo.com/html/?q={quote_plus(query)}"
+    try:
+        async with session.get(url, headers=SEARCH_HEADERS) as resp:
             if resp.status != 200:
                 return []
             html = await resp.text()
@@ -353,101 +527,52 @@ async def _fetch_wiki_results(
     return out
 
 
-async def fetch_live_web_results(query: str, max_results: int = 5) -> list[dict[str, str]]:
-    clean = query.strip()[:240]
+async def fetch_live_web_results(
+    query: str, max_results: int = 6, allow_social_links: bool = False
+) -> list[dict[str, Any]]:
+    clean = _normalize_uzbek_query(query)[:220]
     if not clean:
         return []
-    timeout = aiohttp.ClientTimeout(total=4.8)
+    timeout = aiohttp.ClientTimeout(total=7.0)
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        ddg, uz_wiki, en_wiki = await asyncio.gather(
-            _fetch_ddg_results(session, clean, max_results),
+        ddg_uz, ddg_general, uz_wiki, ru_wiki = await asyncio.gather(
+            _fetch_ddg_results(session, f"{clean} site:uz", 7),
+            _fetch_ddg_results(session, clean, 7),
             _fetch_wiki_results(session, "uz", clean, 2),
-            _fetch_wiki_results(session, "en", clean, 2),
+            _fetch_wiki_results(session, "ru", clean, 2),
             return_exceptions=True,
         )
-    merged: list[dict[str, str]] = []
-    seen: set[str] = set()
-    for batch in (ddg, uz_wiki, en_wiki):
-        if not isinstance(batch, list):
-            continue
-        for item in batch:
-            norm = item["url"].rstrip("/")
-            if norm and norm not in seen:
-                seen.add(norm)
-                merged.append(item)
-            if len(merged) >= max_results:
-                return merged
-    return merged
+        raw_merged: list[dict[str, Any]] = []
+        for batch in (ddg_uz, ddg_general, uz_wiki, ru_wiki):
+            if isinstance(batch, list):
+                raw_merged.extend(batch)
+
+        tokens = _extract_query_tokens(clean)
+        ranked = _deduplicate_and_rank(raw_merged, tokens, allow_social_links)[:max_results]
+        if ranked:
+            excerpts = await asyncio.gather(
+                *(_fetch_clean_page_excerpt(session, item["url"]) for item in ranked[:3]),
+                return_exceptions=True,
+            )
+            for idx, excerpt in enumerate(excerpts):
+                if isinstance(excerpt, str) and excerpt:
+                    ranked[idx]["page_excerpt"] = excerpt
+        return ranked
 
 
-async def stream_ai_answer(
-    chat_key: str,
-    user_text: str,
-    image_b64: str | None,
+async def stream_ai_text_to_telegram(
+    delta_iter: Any,
     context: ContextTypes.DEFAULT_TYPE,
     source_message: Message,
+    sources_footer: str = "",
 ) -> str:
-    """AI dan SSE streaming orqali javob oladi va Telegramda jonli yangilaydi."""
-    today_iso = date.today().isoformat()
-    system_content = (
-        f"{SYSTEM_PROMPT}\n"
-        f"Bugungi sana: {today_iso}. "
-        "QAT'IY QOIDA: Aniq raqamlar, kirish ballari, yo'nalishlar soni, narxlar yoki sanalarni "
-        "hech qachon taxmin qilmang va o'ylab topmang. Agar aniq ma'lumot qidiruv natijasida topilmasa, buni ochiq ayting."
-    )
-    messages: list[dict[str, Any]] = [{"role": "system", "content": system_content}]
-    messages.extend(history.get(chat_key))
-
-    search_results: list[dict[str, str]] = []
-    if not image_b64 and ENABLE_WEB_SEARCH and needs_web_search(user_text):
-        search_results = await fetch_live_web_results(user_text)
-
-    if image_b64:
-        messages.append(
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": user_text},
-                    {
-                        "type": "image_url",
-                        "image_url": {"url": f"data:image/jpeg;base64,{image_b64}"},
-                    },
-                ],
-            }
-        )
-    elif search_results:
-        search_lines = [f"=== JONLI INTERNET QIDIRUV NATIJALARI (Sana: {today_iso}) ==="]
-        for idx, item in enumerate(search_results, start=1):
-            search_lines.append(f"{idx}. {item['title']}")
-            if item["snippet"]:
-                search_lines.append(f"   Mazmuni: {item['snippet']}")
-            search_lines.append(f"   Manba URL: {item['url']}")
-        search_lines.append("=== QIDIRUV NATIJALARI TUGADI ===")
-        search_lines.append(
-            "Faqat yuqoridagi ishonchli natijalarga tayaning; topilmagan raqam yoki ballni taxmin qilmang.\n"
-            f"Foydalanuvchi savoli: {user_text}"
-        )
-        messages.append({"role": "user", "content": "\n".join(search_lines)})
-    else:
-        messages.append({"role": "user", "content": user_text})
-
-    stream = await ai_client.chat.completions.create(
-        model=AI_MODEL,
-        messages=messages,
-        temperature=TEMPERATURE,
-        max_tokens=MAX_TOKENS,
-        stream=True,
-    )
-
+    """Matn chunklarini Telegramda jonli oqim sifatida tahrirlab boradi."""
     accumulated = ""
     sent_msg: Message | None = None
     last_published = ""
     last_edit_ts = 0.0
 
-    async for chunk in stream:
-        if not chunk.choices:
-            continue
-        delta = chunk.choices[0].delta.content or ""
+    async for delta in delta_iter:
         if not delta:
             continue
         accumulated += delta
@@ -481,11 +606,8 @@ async def stream_ai_answer(
         accumulated.strip()
         or "Kechirasiz, javob shakllantira olmadim. Savolni boshqacha yozib ko'ring."
     )
-    if search_results and "http" not in final_text:
-        footer_lines = ["\n\n🔎 Manbalar:"]
-        for item in search_results[:4]:
-            footer_lines.append(f"• {item['title']} — {item['url']}")
-        final_text += "\n".join(footer_lines)
+    if sources_footer and "http" not in final_text:
+        final_text += sources_footer
 
     if sent_msg is None:
         for part in split_message(final_text):
@@ -508,6 +630,239 @@ async def stream_ai_answer(
     return final_text
 
 
+def _is_gemini_native_base_url() -> bool:
+    return "generativelanguage.googleapis.com" in AI_BASE_URL.lower()
+
+
+async def stream_gemini_native_answer(
+    chat_key: str,
+    user_text: str,
+    media_b64: str | None,
+    media_mime: str | None,
+    include_sources: bool,
+    context: ContextTypes.DEFAULT_TYPE,
+    source_message: Message,
+) -> str:
+    """Gemini native endpoint orqali Google Search + rasm + ovoz/audio javobini oqimda oladi."""
+    today_iso = date.today().isoformat()
+    base_root = re.sub(r"/openai/?$", "", AI_BASE_URL.rstrip("/"))
+    url = f"{base_root}/models/{AI_MODEL}:streamGenerateContent?alt=sse&key={AI_API_KEY}"
+
+    source_rule = (
+        "Foydalanuvchi manba/havola so'ragan — javob oxirida rasmiy veb-havolalarni ham bering."
+        if include_sources
+        else "Foydalanuvchi havola/manba SO'RAMAGAN — javobingizda veb-sayt linklari (http...), 'Manbalar:' yoki ortiqcha havolalarni UMUMAN yozmang."
+    )
+    sys_instruction = (
+        f"{SYSTEM_PROMPT}\n"
+        f"Bugungi sana: {today_iso}.\n"
+        "QAT'IY QOIDALAR:\n"
+        "1) Rasmiy va ishonchli manbalarga (.gov.uz, .edu.uz, lex.uz, uzbmb.uz, universitetlar va OAV saytlari) ustuvorlik bering; YouTube/Instagram/eBay kabi saytlarni e'tiborsiz qoldiring.\n"
+        "2) Aniq raqamlar, kirish ballari, yo'nalishlar soni yoki sanalarni taxmin qilmang.\n"
+        f"3) {source_rule}"
+    )
+
+    contents: list[dict[str, Any]] = []
+    for item in history.get(chat_key):
+        role = "model" if item["role"] == "assistant" else "user"
+        contents.append({"role": role, "parts": [{"text": item["content"]}]})
+
+    current_parts: list[dict[str, Any]] = [{"text": user_text}]
+    if media_b64 and media_mime:
+        current_parts.append({"inline_data": {"mime_type": media_mime, "data": media_b64}})
+    contents.append({"role": "user", "parts": current_parts})
+
+    payload = {
+        "systemInstruction": {"parts": [{"text": sys_instruction}]},
+        "contents": contents,
+        "tools": [{"google_search": {}}],
+        "generationConfig": {"temperature": TEMPERATURE, "maxOutputTokens": MAX_TOKENS},
+    }
+
+    grounding_links: list[tuple[str, str]] = []
+    seen_uris: set[str] = set()
+
+    async def gemini_deltas():
+        timeout = aiohttp.ClientTimeout(total=90.0)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(url, json=payload) as resp:
+                if resp.status != 200:
+                    err_text = await resp.text()
+                    raise RuntimeError(f"Gemini HTTP {resp.status}: {err_text[:200]}")
+                while True:
+                    raw_line = await resp.content.readline()
+                    if not raw_line:
+                        break
+                    line = raw_line.decode("utf-8", errors="ignore").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if not data_str or data_str == "[DONE]":
+                        continue
+                    try:
+                        chunk_json = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+                    candidates = chunk_json.get("candidates") or []
+                    if not candidates:
+                        continue
+                    cand = candidates[0]
+                    parts = (cand.get("content") or {}).get("parts") or []
+                    for part in parts:
+                        txt = part.get("text")
+                        if txt:
+                            yield txt
+                    if include_sources:
+                        gm = cand.get("groundingMetadata") or {}
+                        for gc in gm.get("groundingChunks") or []:
+                            web_obj = gc.get("web") or {}
+                            uri = str(web_obj.get("uri", "")).strip()
+                            if uri.startswith("http") and uri not in seen_uris:
+                                seen_uris.add(uri)
+                                title = str(web_obj.get("title", "")).strip() or "Rasmiy manba"
+                                grounding_links.append((title, uri))
+
+    footer = ""
+    return await stream_ai_text_to_telegram(
+        gemini_deltas(),
+        context=context,
+        source_message=source_message,
+        sources_footer=(
+            ("\n\n🔎 Rasmiy manbalar:\n" + "\n".join(f"• {t} — {u}" for t, u in grounding_links[:4]))
+            if (include_sources and grounding_links)
+            else footer
+        ),
+    )
+
+
+async def transcribe_audio_bytes(raw_bytes: bytes, mime_type: str) -> str:
+    ext = "ogg" if "ogg" in mime_type else ("mp4" if "mp4" in mime_type else "mp3")
+    model = "whisper-large-v3-turbo" if "groq.com" in AI_BASE_URL.lower() else "whisper-1"
+    transcript = await ai_client.audio.transcriptions.create(
+        model=model,
+        file=(f"voice_message.{ext}", raw_bytes, mime_type),
+    )
+    text = getattr(transcript, "text", "") or ""
+    return text.strip()
+
+
+async def stream_ai_answer(
+    chat_key: str,
+    user_text: str,
+    image_b64: str | None,
+    context: ContextTypes.DEFAULT_TYPE,
+    source_message: Message,
+    audio_b64: str | None = None,
+    audio_mime: str | None = None,
+) -> str:
+    """AI dan SSE streaming orqali javob oladi va Telegramda jonli yangilaydi."""
+    include_sources = user_requested_sources(user_text)
+
+    if _is_gemini_native_base_url():
+        media_b64 = audio_b64 or image_b64
+        media_mime = audio_mime if audio_b64 else ("image/jpeg" if image_b64 else None)
+        return await stream_gemini_native_answer(
+            chat_key=chat_key,
+            user_text=user_text,
+            media_b64=media_b64,
+            media_mime=media_mime,
+            include_sources=include_sources,
+            context=context,
+            source_message=source_message,
+        )
+
+    today_iso = date.today().isoformat()
+    source_rule = (
+        "3) Foydalanuvchi manba/havola so'ragani uchun javobda rasmiy havolalarni ham bering."
+        if include_sources
+        else "3) Foydalanuvchi havola/manba SO'RAMAGAN — javobingizda veb-sayt linklari (http...), 'Manbalar:' bo'limi yoki ortiqcha havolalarni UMUMAN yozmang."
+    )
+    system_content = (
+        f"{SYSTEM_PROMPT}\n"
+        f"Bugungi sana: {today_iso}.\n"
+        "QAT'IY QOIDALAR:\n"
+        "1) Aniq raqamlar, kirish ballari, yo'nalishlar soni, narxlar yoki sanalarni "
+        "hech qachon taxmin qilmang va o'ylab topmang. Agar aniq ma'lumot qidiruv natijasida topilmasa, buni ochiq ayting.\n"
+        f"{source_rule}"
+    )
+    messages: list[dict[str, Any]] = [{"role": "system", "content": system_content}]
+    messages.extend(history.get(chat_key))
+
+    search_results: list[dict[str, Any]] = []
+    if not image_b64 and ENABLE_WEB_SEARCH and needs_web_search(user_text):
+        search_results = await fetch_live_web_results(
+            user_text,
+            allow_social_links=include_sources,
+        )
+
+    if image_b64:
+        messages.append(
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": user_text},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/jpeg;base64,{image_b64}"},
+                    },
+                ],
+            }
+        )
+    elif search_results:
+        search_lines = [f"=== RASMIY VA ISHONCHLI INTERNET QIDIRUV NATIJALARI (Sana: {today_iso}) ==="]
+        for idx, item in enumerate(search_results, start=1):
+            search_lines.append(f"{idx}. {item['title']} [{item.get('domain', '')}]")
+            if item.get("snippet"):
+                search_lines.append(f"   Qisqacha: {item['snippet']}")
+            if item.get("page_excerpt"):
+                search_lines.append(f"   Sahifa matni: {item['page_excerpt']}")
+            if include_sources:
+                search_lines.append(f"   Manba URL: {item['url']}")
+        search_lines.append("=== QIDIRUV NATIJALARI TUGADI ===")
+        search_lines.append(
+            "Faqat yuqoridagi rasmiy/ishonchli natijalarga tayanib batafsil javob bering; topilmagan raqam yoki ballni taxmin qilmang.\n"
+            + (
+                "Foydalanuvchi havola so'ragani uchun kerakli rasmiy havolani keltiring.\n"
+                if include_sources
+                else "Javobda linklar yoki 'Manbalar:' bo'limini UMUMAN yozmang.\n"
+            )
+            + f"Foydalanuvchi savoli: {user_text}"
+        )
+        messages.append({"role": "user", "content": "\n".join(search_lines)})
+    else:
+        messages.append({"role": "user", "content": user_text})
+
+    stream = await ai_client.chat.completions.create(
+        model=AI_MODEL,
+        messages=messages,
+        temperature=TEMPERATURE,
+        max_tokens=MAX_TOKENS,
+        stream=True,
+    )
+
+    async def openai_deltas():
+        async for chunk in stream:
+            if not chunk.choices:
+                continue
+            delta = chunk.choices[0].delta.content or ""
+            if delta:
+                yield delta
+
+    footer = ""
+    if include_sources and search_results:
+        footer_lines = ["\n\n🔎 Rasmiy manbalar:"]
+        for item in search_results[:4]:
+            footer_lines.append(f"• {item['title']} — {item['url']}")
+        footer = "\n".join(footer_lines)
+
+    return await stream_ai_text_to_telegram(
+        openai_deltas(),
+        context=context,
+        source_message=source_message,
+        sources_footer=footer,
+    )
+
+
 # --------------------------------------------------------------------------
 # Telegram Handlerlar
 # --------------------------------------------------------------------------
@@ -519,7 +874,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         context,
         msg,
         "Salom! Men bulutli serverda 24/7 ishlaydigan AI assistentman.\n\n"
-        "• Matnli savol yozing yoki rasm yuboring — tezda javob beraman.\n"
+        "• Matnli savol yozing, rasm yoki ovozli xabar yuboring — tezda javob beraman.\n"
         "• Suhbat tarixini eslab qolaman.\n"
         "• /reset — suhbat tarixini tozalash\n"
         "• /help — yordam",
@@ -535,6 +890,7 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         msg,
         "Buyruqlar va imkoniyatlar:\n"
         "• Oddiy matn yuboring — jonli AI javob qaytaraman.\n"
+        "• Ovozli xabar yoki audio yuboring — tinglab tushunib javob beraman.\n"
         "• Rasm yuboring (izoh bilan yoki izohsiz) — tahlil qilib beraman.\n"
         "• /reset — yangi mavzu boshlash uchun xotirani tozalaydi.",
     )
@@ -548,7 +904,19 @@ async def cmd_reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await send_reply(context, msg, "Suhbat tarixi tozalandi. Yangi mavzudan boshlaymiz!")
 
 
-async def handle_text_or_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+def _extract_audio_descriptor(message: Message) -> tuple[str, str] | None:
+    if message.voice:
+        return message.voice.file_id, (message.voice.mime_type or "audio/ogg")
+    if message.audio:
+        return message.audio.file_id, (message.audio.mime_type or "audio/mpeg")
+    if message.video_note:
+        return message.video_note.file_id, "video/mp4"
+    if message.document and message.document.mime_type and message.document.mime_type.startswith("audio/"):
+        return message.document.file_id, message.document.mime_type
+    return None
+
+
+async def handle_text_photo_or_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.effective_message
     if message is None:
         return
@@ -561,11 +929,16 @@ async def handle_text_or_photo(update: Update, context: ContextTypes.DEFAULT_TYP
         return
 
     has_photo = bool(message.photo)
+    audio_info = _extract_audio_descriptor(message)
     raw_text = (message.text or message.caption or "").strip()
-    if not raw_text and not has_photo:
+    if not raw_text and not has_photo and audio_info is None:
         return
 
-    user_prompt = raw_text or "Ushbu rasmni batafsil tahlil qilib tushuntirib ber."
+    user_prompt = raw_text or (
+        "Ushbu rasmni batafsil tahlil qilib tushuntirib ber."
+        if has_photo
+        else "Ushbu ovozli xabarni tinglab, foydalanuvchi tilda aniq va foydali javob ber."
+    )
     c_key = chat_key_for(message)
     lock = chat_locks[c_key]
 
@@ -589,8 +962,43 @@ async def handle_text_or_photo(update: Update, context: ContextTypes.DEFAULT_TYP
                 )
 
             image_b64: str | None = None
+            audio_b64: str | None = None
+            audio_mime: str | None = None
             history_note = user_prompt
-            if has_photo and message.photo:
+
+            if audio_info is not None:
+                audio_file_id, detected_mime = audio_info
+                tg_audio = await context.bot.get_file(audio_file_id)
+                raw_audio_bytes = bytes(await tg_audio.download_as_bytearray())
+
+                if _is_gemini_native_base_url():
+                    audio_b64 = base64.b64encode(raw_audio_bytes).decode("ascii")
+                    audio_mime = detected_mime
+                    history_note = f"[Ovozli xabar yuborildi] {raw_text}".strip()
+                elif "openrouter.ai" in AI_BASE_URL.lower():
+                    await send_reply(
+                        context,
+                        message,
+                        "OpenRouter orqali ovozli xabarni to'g'ridan-to'g'ri tanib bo'lmaydi. "
+                        "Ovozli xabarlar uchun AI_BASE_URL sifatida Gemini yoki Groq (Whisper) ishlating.",
+                    )
+                    return
+                else:
+                    transcript = await transcribe_audio_bytes(raw_audio_bytes, detected_mime)
+                    if not transcript:
+                        await send_reply(
+                            context,
+                            message,
+                            "Ovozli xabardagi nutqni aniqlab bo'lmadi. Iltimos, aniqroq gapirib qayta yuboring.",
+                        )
+                        return
+                    user_prompt = (
+                        f"{raw_text}\n\n[Ovozli xabar mazmuni]: {transcript}"
+                        if raw_text
+                        else transcript
+                    )
+                    history_note = f"[Ovoz]: {transcript}"
+            elif has_photo and message.photo:
                 largest_photo = message.photo[-1]
                 tg_file = await context.bot.get_file(largest_photo.file_id)
                 raw_bytes = bytes(await tg_file.download_as_bytearray())
@@ -603,6 +1011,8 @@ async def handle_text_or_photo(update: Update, context: ContextTypes.DEFAULT_TYP
                 image_b64=image_b64,
                 context=context,
                 source_message=message,
+                audio_b64=audio_b64,
+                audio_mime=audio_mime,
             )
 
             history.append(c_key, "user", history_note)
@@ -631,7 +1041,7 @@ async def handle_unsupported(update: Update, context: ContextTypes.DEFAULT_TYPE)
     await send_reply(
         context,
         msg,
-        "Hozircha matn va rasmlarni tushunaman. Iltimos, savolingizni matn yoki rasm ko'rinishida yuboring.",
+        "Hozircha matn, ovozli xabar va rasmlarni tushunaman. Iltimos, savolingizni shu ko'rinishda yuboring.",
     )
 
 
@@ -655,11 +1065,22 @@ def build_application() -> Application:
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("reset", cmd_reset))
     app.add_handler(
-        MessageHandler((filters.TEXT | filters.PHOTO) & ~filters.COMMAND, handle_text_or_photo)
+        MessageHandler(
+            (
+                filters.TEXT
+                | filters.PHOTO
+                | filters.VOICE
+                | filters.AUDIO
+                | filters.VIDEO_NOTE
+                | filters.Document.AUDIO
+            )
+            & ~filters.COMMAND,
+            handle_text_photo_or_voice,
+        )
     )
     app.add_handler(
         MessageHandler(
-            (filters.VOICE | filters.Document.ALL | filters.VIDEO | filters.Sticker.ALL)
+            ((filters.Document.ALL & ~filters.Document.AUDIO) | filters.VIDEO | filters.Sticker.ALL)
             & ~filters.COMMAND,
             handle_unsupported,
         )

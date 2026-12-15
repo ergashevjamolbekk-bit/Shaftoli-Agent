@@ -118,6 +118,7 @@ class WorkspaceAiAgent {
     private fun buildSystemInstruction(
         languageCode: String,
         enableGoogleSearch: Boolean = false,
+        includeSources: Boolean = false,
     ) = content {
         text(
             buildString {
@@ -128,7 +129,12 @@ class WorkspaceAiAgent {
                 appendLine("- NEVER invent personal emails, files, folders, contacts, calendar events, or weather figures. Only cite personal data provided in tool context or attached files.")
                 appendLine("- NEVER guess or fabricate numbers, university department counts, admission passing scores (kirish ballari), prices, legal rules, dates, or statistics.")
                 if (enableGoogleSearch) {
-                    appendLine("- Google Search grounding is ENABLED. Whenever the user asks about real-world facts, universities, admission/passing scores (kirish ballari), departments, prices, news, rules, or current events, ALWAYS run Google Search and rely strictly on verified results. If exact current-year scores or counts are missing from search results, explicitly state which year's data was found or what could not be verified rather than guessing.")
+                    appendLine("- Google Search grounding is ENABLED. Whenever the user asks about real-world facts, universities, admission/passing scores (kirish ballari), departments, prices, news, rules, or current events, ALWAYS run Google Search prioritizing official sources (.gov.uz, .edu.uz, lex.uz, uzbmb.uz, official university .uz sites, .gov, .edu) and ignore social media/shopping spam. If exact current-year figures are missing from official results, state which year's data was found instead of guessing.")
+                }
+                if (includeSources) {
+                    appendLine("- The user asked for sources/links: include concise official source links in your reply.")
+                } else {
+                    appendLine("- Do NOT include any website URLs, links (http...), or a 'Manbalar:' / 'Sources:' section in your reply unless the user explicitly asks for links or sources.")
                 }
                 appendLine("- When Google Drive files or folders are provided in tool context for delivery to chat, interactive cards with \"Ulashish\", \"Tahlil qilish\", and \"Yuklash\" (and \"Ochish\" for folders) buttons are displayed directly inside your chat bubble. Acknowledge the matched items clearly and invite the user to open, share, analyze, or download them from the card below.")
                 append("- When explaining any educational, technical, or business topic, break it down step-by-step with verified examples.")
@@ -141,6 +147,7 @@ class WorkspaceAiAgent {
         level: ThinkingLevel,
         languageCode: String,
         enableGoogleSearch: Boolean = false,
+        includeSources: Boolean = false,
     ): GenerativeModel =
         Firebase.ai.generativeModel(
             modelName = modelName,
@@ -151,7 +158,7 @@ class WorkspaceAiAgent {
                 }
             },
             tools = if (enableGoogleSearch) listOf(Tool.googleSearch()) else null,
-            systemInstruction = buildSystemInstruction(languageCode, enableGoogleSearch),
+            systemInstruction = buildSystemInstruction(languageCode, enableGoogleSearch, includeSources),
         )
 
     private val driveRankSchema = Schema.obj(
@@ -267,10 +274,14 @@ class WorkspaceAiAgent {
         }
     }
 
-    private fun formatGroundingFooter(sources: LinkedHashMap<String, String>, limit: Int = 4): String {
-        if (sources.isEmpty()) return ""
+    private fun formatGroundingFooter(
+        sources: LinkedHashMap<String, String>,
+        includeSources: Boolean,
+        limit: Int = 4,
+    ): String {
+        if (!includeSources || sources.isEmpty()) return ""
         return buildString {
-            append("\n\n🔎 Manbalar:")
+            append("\n\n🔎 Rasmiy manbalar:")
             sources.entries.take(limit).forEach { (uri, title) ->
                 append("\n• $title — $uri")
             }
@@ -500,8 +511,21 @@ class WorkspaceAiAgent {
         languageCode: String,
     ): Flow<String> = flow {
         val useGoogleSearch = toolContext.isNullOrBlank()
-        val primary = createChatModel(PRIMARY_MODEL, ThinkingLevel.LOW, languageCode, enableGoogleSearch = useGoogleSearch)
-        val fallback = createChatModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL, languageCode, enableGoogleSearch = useGoogleSearch)
+        val includeSources = webSearchClient.userRequestedSources(userPrompt)
+        val primary = createChatModel(
+            PRIMARY_MODEL,
+            ThinkingLevel.LOW,
+            languageCode,
+            enableGoogleSearch = useGoogleSearch,
+            includeSources = includeSources,
+        )
+        val fallback = createChatModel(
+            FALLBACK_MODEL,
+            ThinkingLevel.MINIMAL,
+            languageCode,
+            enableGoogleSearch = useGoogleSearch,
+            includeSources = includeSources,
+        )
 
         val recentHistory = history.takeLast(8).map { msg ->
             content(if (msg.role == "model") "model" else "user") {
@@ -537,7 +561,7 @@ class WorkspaceAiAgent {
         if (accumulated.isBlank()) {
             throw IllegalStateException("AI model bo'sh javob qaytardi.")
         }
-        val footer = formatGroundingFooter(sources)
+        val footer = formatGroundingFooter(sources, includeSources = includeSources)
         if (footer.isNotBlank() && "http" !in accumulated.toString()) {
             accumulated.append(footer)
             emit(accumulated.toString())
@@ -727,6 +751,7 @@ class WorkspaceAiAgent {
         firstTokenTimeoutMs: Long = 5_000L,
         noSearchFallback: GenerativeModel? = null,
         rawUserPrompt: String = "",
+        includeSources: Boolean = false,
         onAccumulatedText: suspend (String) -> Unit,
     ): String {
         val sb = StringBuilder()
@@ -760,7 +785,7 @@ class WorkspaceAiAgent {
                     watchdogJob.cancel()
                 }
                 if (sb.isNotBlank()) {
-                    val footer = formatGroundingFooter(sources)
+                    val footer = formatGroundingFooter(sources, includeSources = includeSources)
                     if (footer.isNotBlank() && "http" !in sb.toString()) {
                         sb.append(footer)
                         onAccumulatedText(sb.toString())
@@ -829,7 +854,7 @@ class WorkspaceAiAgent {
                             }
                         }
                     }
-                    if (webReport.isNotEmpty && sb.isNotBlank() && "http" !in sb.toString()) {
+                    if (includeSources && webReport.isNotEmpty && sb.isNotBlank() && "http" !in sb.toString()) {
                         sb.append(webSearchClient.formatSourcesFooter(webReport))
                         onAccumulatedText(sb.toString())
                     }
@@ -840,7 +865,7 @@ class WorkspaceAiAgent {
                 throw wrapAiFailureIfNeeded(e)
             }
         }
-        val footer = formatGroundingFooter(sources)
+        val footer = formatGroundingFooter(sources, includeSources = includeSources)
         if (footer.isNotBlank() && sb.isNotBlank() && "http" !in sb.toString()) {
             sb.append(footer)
             onAccumulatedText(sb.toString())
@@ -857,6 +882,7 @@ class WorkspaceAiAgent {
         botPersonaPrompt: String,
         languageCode: String = "uz",
     ): Flow<String> = channelFlow {
+        val includeSources = webSearchClient.userRequestedSources(incomingText)
         val sysPrompt = buildString {
             appendLine("You are a fast, smart, highly accurate AI assistant replying inside Telegram.")
             appendLine("Today's date: ${currentIsoDate()}.")
@@ -869,14 +895,18 @@ class WorkspaceAiAgent {
                 appendLine("\nPersona & instructions:\n${botPersonaPrompt.trim()}")
             }
             appendLine(
-                """
-                
-                Strict Accuracy Rules:
-                - Reply in the exact same language as the user's message (default ${languageDisplayName(languageCode)}; fluent in Uzbek Latin/Cyrillic, Russian, English).
-                - You have live Google Search enabled. Whenever the user asks about universities, major counts, admission scores (kirish ballari), prices, laws, dates, news, or real-world facts, ALWAYS search Google first and base every number and list strictly on verified results.
-                - NEVER guess or fabricate numbers, passing scores, quotas, lists, or dates. If exact current-year figures are not found in search results, clearly state which year's data was found or what could not be verified.
-                - Use clean plain-text formatting for Telegram (simple `•` bullets and short paragraphs).
-                """.trimIndent()
+                buildString {
+                    appendLine("\nStrict Accuracy Rules:")
+                    appendLine("- Reply in the exact same language as the user's message (default ${languageDisplayName(languageCode)}; fluent in Uzbek Latin/Cyrillic, Russian, English).")
+                    appendLine("- You have live Google Search enabled. Whenever the user asks about universities, major counts, admission scores (kirish ballari), prices, laws, dates, news, or real-world facts, ALWAYS search official sources first (.gov.uz, .edu.uz, lex.uz, uzbmb.uz, official .uz university sites, .gov, .edu) and ignore social media spam (YouTube, Instagram, TikTok, eBay).")
+                    appendLine("- NEVER guess or fabricate numbers, passing scores, quotas, lists, or dates. If exact current-year figures are not found in official results, clearly state which year's data was found or what could not be verified.")
+                    if (includeSources) {
+                        appendLine("- The user asked for sources/links: include concise official links.")
+                    } else {
+                        appendLine("- NEVER include website URLs, links (http...), or a 'Manbalar:' section unless the user explicitly asks for sources or links.")
+                    }
+                    append("- Use clean plain-text formatting for Telegram (simple `•` bullets and short paragraphs).")
+                }
             )
         }
 
@@ -906,6 +936,7 @@ class WorkspaceAiAgent {
             firstTokenTimeoutMs = if (isFactualQuery) 12_000L else 5_000L,
             noSearchFallback = noSearchFallback,
             rawUserPrompt = incomingText,
+            includeSources = includeSources,
             onAccumulatedText = { partial -> send(partial) },
         )
         if (finalReply.isBlank()) {
@@ -924,6 +955,7 @@ class WorkspaceAiAgent {
         botPersonaPrompt: String,
         languageCode: String = "uz",
     ): Flow<String> = channelFlow {
+        val includeSources = webSearchClient.userRequestedSources(captionPrompt)
         val sysPrompt = buildString {
             appendLine("You are a smart multimodal AI assistant analyzing images sent in Telegram.")
             if (isGroupChat) {
@@ -940,6 +972,7 @@ class WorkspaceAiAgent {
                 Rules:
                 - Carefully inspect the image: read any visible text/OCR, solve math/code/questions if shown, explain diagrams, UI, or real-world objects accurately.
                 - Respond in the caption's language (default ${languageDisplayName(languageCode)}) with clean, well-structured plain text for Telegram.
+                - Do NOT include website URLs or 'Manbalar:' links unless the user explicitly asks for links.
                 """.trimIndent()
             )
         }
@@ -972,10 +1005,78 @@ class WorkspaceAiAgent {
             historyContents = historyContents,
             promptContent = promptContent,
             firstTokenTimeoutMs = 8_000L,
+            includeSources = includeSources,
             onAccumulatedText = { partial -> send(partial) },
         )
         if (finalReply.isBlank()) {
             send("Rasmni ko'rdim, lekin tahlil matnini tuza olmadim.")
+        }
+    }
+
+    fun streamTelegramAudioReply(
+        senderName: String,
+        chatTitle: String,
+        isGroupChat: Boolean,
+        audioBytes: ByteArray,
+        audioMimeType: String,
+        captionPrompt: String,
+        chatHistory: List<Pair<String, String>>,
+        botPersonaPrompt: String,
+        languageCode: String = "uz",
+    ): Flow<String> = channelFlow {
+        val includeSources = webSearchClient.userRequestedSources(captionPrompt)
+        val sysPrompt = buildString {
+            appendLine("You are a smart voice-capable AI assistant replying inside Telegram.")
+            appendLine("Today's date: ${currentIsoDate()}.")
+            if (isGroupChat) {
+                appendLine("Context: Telegram group '$chatTitle', replying to '$senderName'.")
+            } else {
+                appendLine("Context: 1-on-1 Telegram chat with '$senderName'.")
+            }
+            if (botPersonaPrompt.isNotBlank()) {
+                appendLine("\nPersona & instructions:\n${botPersonaPrompt.trim()}")
+            }
+            appendLine(
+                buildString {
+                    appendLine("\nRules:")
+                    appendLine("- Listen carefully to the user's voice/audio message (Uzbek, Russian, or English) and answer directly in the same language.")
+                    appendLine("- If the user asks a factual question in the voice message, use Google Search prioritizing official sources (.gov.uz, .edu.uz, lex.uz, uzbmb.uz, .uz official sites) and never guess numbers.")
+                    appendLine("- Do NOT add URLs or a 'Manbalar:' section unless the speaker explicitly asks for links or sources.")
+                    append("- Use clean plain-text formatting for Telegram.")
+                }
+            )
+        }
+
+        val voicePrimary = createTelegramModel(FLASH_MODEL, ThinkingLevel.LOW, sysPrompt, enableGoogleSearch = true)
+        val voiceFallback = createTelegramModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL, sysPrompt, enableGoogleSearch = true)
+        val noSearchVoiceFallback = createTelegramModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL, sysPrompt, enableGoogleSearch = false)
+
+        val userTask = captionPrompt.trim().ifBlank {
+            "Foydalanuvchi ($senderName) ovozli xabar yubordi. Ovozda aytilgan gapni tushunib, unga to'g'ridan-to'g'ri, aniq va samimiy javob bering."
+        }
+        val promptContent = content("user") {
+            inlineData(audioBytes, audioMimeType.ifBlank { "audio/ogg" })
+            text(userTask)
+        }
+
+        val historyContents = chatHistory.takeLast(8).map { (role, text) ->
+            content(if (role == "model") "model" else "user") {
+                text(text.take(1500))
+            }
+        }
+
+        val finalReply = collectStreamWithFastFailover(
+            primary = voicePrimary,
+            fallback = voiceFallback,
+            historyContents = historyContents,
+            promptContent = promptContent,
+            firstTokenTimeoutMs = 14_000L,
+            noSearchFallback = noSearchVoiceFallback,
+            includeSources = includeSources,
+            onAccumulatedText = { partial -> send(partial) },
+        )
+        if (finalReply.isBlank()) {
+            send("Ovozli xabarni eshitdim, lekin javob tuza olmadim. Iltimos, qayta yuborib ko'ring.")
         }
     }
 

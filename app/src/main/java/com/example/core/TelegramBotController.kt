@@ -615,8 +615,17 @@ object TelegramBotController {
         item: TelegramUpdateItem,
         snapshotHistory: List<Pair<String, String>>,
         imgBytes: ByteArray?,
+        audioBytes: ByteArray? = null,
+        effectiveUserText: String = item.text,
     ): Flow<String> {
         val todayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+        val mediaBytes = imgBytes ?: audioBytes
+        val mediaMime = when {
+            imgBytes != null -> item.photoMimeType
+            audioBytes != null -> item.audioMimeType
+            else -> null
+        }
+
         if (cfg.aiProvider == "gemini_api" && isUsableAiKey(cfg.aiApiKey)) {
             val sysPrompt = buildString {
                 if (cfg.personaPrompt.isNotBlank()) appendLine(cfg.personaPrompt.trim())
@@ -627,7 +636,7 @@ object TelegramBotController {
                     appendLine("Foydalanuvchi: '${item.senderName}'.")
                 }
                 appendLine(
-                    "Sizda jonli Google Qidiruv (google_search) mavjud. Aniq faktlar, universitet yo'nalishlari, kirish ballari, narxlar, qonunlar yoki yangiliklar so'ralganda Google Qidiruvdan foydalanib, faqat tasdiqlangan ma'lumotga asoslanib foydalanuvchi tilida aniq javob bering. Aniq raqam topilmasa, taxmin qilmang va o'ylab topmang."
+                    "Sizda jonli Google Qidiruv (google_search) mavjud. Aniq faktlar, universitet yo'nalishlari, kirish ballari, narxlar, qonunlar yoki yangiliklar so'ralganda Google Qidiruvdan rasmiy manbalarga (.gov.uz, .edu.uz, lex.uz, uzbmb.uz, rasmiy .uz saytlar) ustuvorlik berib javob bering. Aniq raqam topilmasa, taxmin qilmang. Foydalanuvchi havola yoki manba so'ramasa, veb-sayt linklarini yozmang."
                 )
             }
             return openAiClient.streamGeminiNativeWithSearch(
@@ -636,9 +645,9 @@ object TelegramBotController {
                 model = cfg.aiModel,
                 systemPrompt = sysPrompt,
                 chatHistory = snapshotHistory,
-                userText = item.text,
-                imageBytes = imgBytes,
-                imageMimeType = item.photoMimeType,
+                userText = effectiveUserText,
+                imageBytes = mediaBytes,
+                imageMimeType = mediaMime,
             )
         }
 
@@ -652,7 +661,7 @@ object TelegramBotController {
                     appendLine("Foydalanuvchi: '${item.senderName}'.")
                 }
                 appendLine(
-                    "Foydalanuvchi qaysi tilda yozsa, o'sha tilda aniq va rostgo'y javob bering. Agar xabarda jonli qidiruv natijalari berilgan bo'lsa, faqat o'sha tasdiqlangan fakt va raqamlarga tayaning; bilmagan aniq raqam, ball yoki sanani hech qachon taxmin qilib yozmang."
+                    "Foydalanuvchi qaysi tilda yozsa, o'sha tilda aniq va rostgo'y javob bering. Agar xabarda jonli qidiruv natijalari berilgan bo'lsa, faqat o'sha tasdiqlangan fakt va raqamlarga tayaning; bilmagan aniq raqam, ball yoki sanani taxmin qilmang. Foydalanuvchi manba/link so'ramasa, javobda veb-sayt havolalarini yozmang."
                 )
             }
             return openAiClient.streamChatCompletion(
@@ -661,30 +670,40 @@ object TelegramBotController {
                 model = cfg.aiModel,
                 systemPrompt = sysPrompt,
                 chatHistory = snapshotHistory,
-                userText = item.text,
+                userText = effectiveUserText,
                 imageBytes = imgBytes,
                 imageMimeType = item.photoMimeType,
             )
         }
 
-        return if (imgBytes != null) {
-            aiAgent.streamTelegramImageReply(
+        return when {
+            imgBytes != null -> aiAgent.streamTelegramImageReply(
                 senderName = item.senderName,
                 chatTitle = item.chatTitle,
                 isGroupChat = item.isGroupChat,
                 imageBytes = imgBytes,
                 imageMimeType = item.photoMimeType ?: "image/jpeg",
-                captionPrompt = item.text,
+                captionPrompt = effectiveUserText,
                 chatHistory = snapshotHistory,
                 botPersonaPrompt = cfg.personaPrompt,
                 languageCode = "uz",
             )
-        } else {
-            aiAgent.streamTelegramReply(
+            audioBytes != null -> aiAgent.streamTelegramAudioReply(
                 senderName = item.senderName,
                 chatTitle = item.chatTitle,
                 isGroupChat = item.isGroupChat,
-                incomingText = item.text,
+                audioBytes = audioBytes,
+                audioMimeType = item.audioMimeType ?: "audio/ogg",
+                captionPrompt = effectiveUserText,
+                chatHistory = snapshotHistory,
+                botPersonaPrompt = cfg.personaPrompt,
+                languageCode = "uz",
+            )
+            else -> aiAgent.streamTelegramReply(
+                senderName = item.senderName,
+                chatTitle = item.chatTitle,
+                isGroupChat = item.isGroupChat,
+                incomingText = effectiveUserText,
                 chatHistory = snapshotHistory,
                 botPersonaPrompt = cfg.personaPrompt,
                 languageCode = "uz",
@@ -709,10 +728,21 @@ object TelegramBotController {
         val chatKey = if (isBusiness) "biz_${item.chatId}" else "bot_${item.chatId}"
         val timeStr = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(item.timestampSec * 1000L))
         val replyMsgId = if (item.isGroupChat) item.messageId else null
-        val displayUserText = buildString {
-            if (item.photoFileId != null) append("[Rasm] ")
-            else if (item.isUnsupportedMedia) append("[Media] ")
-            append(item.text.ifBlank { if (item.photoFileId != null) "(Matnsiz rasm)" else "(Media fayl)" })
+        var displayUserText = buildString {
+            when {
+                item.photoFileId != null -> append("[Rasm] ")
+                item.audioFileId != null -> append("[Ovozli xabar] ")
+                item.isUnsupportedMedia -> append("[Media] ")
+            }
+            append(
+                item.text.ifBlank {
+                    when {
+                        item.photoFileId != null -> "(Matnsiz rasm)"
+                        item.audioFileId != null -> "(Ovozli xabar)"
+                        else -> "(Media fayl)"
+                    }
+                }
+            )
         }
 
         val store = getHistoryStore(appCtx)
@@ -777,6 +807,7 @@ object TelegramBotController {
                 "/help" -> {
                     val reply = "Qanday ishlayman:\n" +
                         "• Oddiy matn yozing — tezkor javob beraman.\n" +
+                        "• Ovozli xabar yoki audio yuboring — tinglab javob beraman.\n" +
                         "• Rasm yuboring — matn, masala yoki rasmni tahlil qilaman.\n" +
                         "• Oldingi 20 ta xabarni eslab qolaman.\n" +
                         "• /reset — suhbat tarixini tozalaydi."
@@ -805,7 +836,7 @@ object TelegramBotController {
         }
 
         if (item.isUnsupportedMedia) {
-            val reply = "Hozircha matnli xabarlar va rasmlarni tushunaman. Iltimos, savolingizni matn yoki rasm ko'rinishida yuboring."
+            val reply = "Hozircha matnli xabarlar, ovozli xabarlar va rasmlarni tushunaman. Iltimos, savolingizni matn, ovoz yoki rasm ko'rinishida yuboring."
             runCatching {
                 api.sendMessage(token, item.chatId, reply, replyMsgId, item.messageThreadId, item.businessConnectionId)
             }
@@ -847,8 +878,41 @@ object TelegramBotController {
             } else {
                 null
             }
+            val rawAudioBytes = if (item.audioFileId != null) {
+                api.downloadTelegramFile(token, item.audioFileId)
+            } else {
+                null
+            }
 
-            val replyFlow = buildReplyFlow(cfg, item, snapshotHistory, imgBytes)
+            var effectiveUserText = item.text
+            var audioBytesForAi: ByteArray? = rawAudioBytes
+            if (rawAudioBytes != null && cfg.aiProvider != "gemini" && cfg.aiProvider != "gemini_api") {
+                if (cfg.aiProvider == "openrouter") {
+                    throw IllegalStateException("OpenRouter ovozli xabarlarni qo'llab-quvvatlamaydi. Ovoz uchun Gemini yoki Groq ni tanlang.")
+                }
+                val transcript = openAiClient.transcribeAudio(
+                    apiKey = cfg.aiApiKey,
+                    baseUrl = cfg.aiBaseUrl,
+                    audioBytes = rawAudioBytes,
+                    mimeType = item.audioMimeType ?: "audio/ogg",
+                )
+                effectiveUserText = if (item.text.isNotBlank()) {
+                    "${item.text}\n[Ovozli xabar matni]: $transcript"
+                } else {
+                    transcript
+                }
+                displayUserText = "[Ovoz] $transcript"
+                audioBytesForAi = null
+            }
+
+            val replyFlow = buildReplyFlow(
+                cfg = cfg,
+                item = item,
+                snapshotHistory = snapshotHistory,
+                imgBytes = imgBytes,
+                audioBytes = audioBytesForAi,
+                effectiveUserText = effectiveUserText,
+            )
 
             var sentMessageId: Long? = null
             var lastPublishedText = ""

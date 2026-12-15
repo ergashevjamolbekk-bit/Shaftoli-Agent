@@ -7,6 +7,7 @@ import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.withContext
 import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -168,11 +169,71 @@ class OpenAiCompatibleClient(
                 if (accumulated.isBlank()) {
                     throw IOException("AI model bo'sh javob qaytardi.")
                 }
-                if (searchReport.isNotEmpty && "http" !in accumulated.toString()) {
+                if (searchReport.isNotEmpty && searchReport.userAskedForSources && "http" !in accumulated.toString()) {
                     accumulated.append(webSearchClient.formatSourcesFooter(searchReport))
                     send(accumulated.toString())
                 }
             }
+        }
+    }
+
+    /**
+     * Transcribes Telegram voice/audio files using Groq (`whisper-large-v3-turbo`) or OpenAI (`whisper-1`).
+     */
+    suspend fun transcribeAudio(
+        apiKey: String,
+        baseUrl: String,
+        audioBytes: ByteArray,
+        mimeType: String,
+    ): String = withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        require(cleanKey.isNotBlank() && !cleanKey.startsWith("REPLACE")) {
+            "Ovozni matnga aylantirish uchun API kalit kiritilmagan."
+        }
+        val cleanBase = baseUrl.trim().trimEnd('/').ifBlank { "https://api.openai.com/v1" }
+        val whisperModel = if ("groq.com" in cleanBase.lowercase()) {
+            "whisper-large-v3-turbo"
+        } else {
+            "whisper-1"
+        }
+        val cleanMime = mimeType.ifBlank { "audio/ogg" }
+        val ext = when {
+            "ogg" in cleanMime -> "ogg"
+            "mp4" in cleanMime || "m4a" in cleanMime -> "mp4"
+            "wav" in cleanMime -> "wav"
+            "webm" in cleanMime -> "webm"
+            else -> "mp3"
+        }
+
+        val multipart = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .addFormDataPart("model", whisperModel)
+            .addFormDataPart(
+                "file",
+                "voice.$ext",
+                audioBytes.toRequestBody(cleanMime.toMediaType()),
+            )
+            .build()
+
+        val req = Request.Builder()
+            .url("$cleanBase/audio/transcriptions")
+            .addHeader("Authorization", "Bearer $cleanKey")
+            .post(multipart)
+            .build()
+
+        httpClient.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                val parsedMsg = runCatching {
+                    JSONObject(body).optJSONObject("error")?.optString("message")
+                }.getOrNull()?.takeIf { it.isNotBlank() }
+                throw IOException(parsedMsg ?: "Ovozni tushunish xatoligi (HTTP ${resp.code})")
+            }
+            val text = runCatching { JSONObject(body).optString("text") }.getOrDefault("").trim()
+            if (text.isBlank()) {
+                throw IOException("Ovozli xabardan nutq aniqlanmadi.")
+            }
+            text
         }
     }
 
@@ -201,6 +262,7 @@ class OpenAiCompatibleClient(
         val cleanModel = model.trim()
             .removePrefix("models/")
             .ifBlank { "gemini-3.5-flash-lite" }
+        val includeSources = webSearchClient.userRequestedSources(userText)
 
         val contentsJson = JSONArray()
         val normalizedHistory = chatHistory.takeLast(20)
@@ -219,14 +281,21 @@ class OpenAiCompatibleClient(
         }
 
         val currentParts = JSONArray().apply {
+            val mime = imageMimeType?.takeIf {
+                it.startsWith("image/") || it.startsWith("audio/") || it.startsWith("video/")
+            } ?: "image/jpeg"
+            val isAudioOrVoice = mime.startsWith("audio/") || mime == "video/mp4"
             val promptText = if (imageBytes != null && imageBytes.isNotEmpty()) {
-                userText.ifBlank { "Ushbu rasmni batafsil tahlil qilib tushuntirib ber." }
+                if (isAudioOrVoice) {
+                    userText.ifBlank { "Ovozli xabarni tinglab, aytilgan fikr yoki savolga to'g'ridan-to'g'ri va aniq javob bering." }
+                } else {
+                    userText.ifBlank { "Ushbu rasmni batafsil tahlil qilib tushuntirib ber." }
+                }
             } else {
                 userText.take(3500)
             }
             put(JSONObject().apply { put("text", promptText) })
             if (imageBytes != null && imageBytes.isNotEmpty()) {
-                val mime = imageMimeType?.takeIf { it.startsWith("image/") } ?: "image/jpeg"
                 val b64 = Base64.encodeToString(imageBytes, Base64.NO_WRAP)
                 put(
                     JSONObject().apply {
@@ -389,13 +458,13 @@ class OpenAiCompatibleClient(
                         if (accumulated.isBlank()) {
                             throw IOException("Gemini API bo'sh javob qaytardi.")
                         }
-                        if (sources.isNotEmpty() && "http" !in accumulated.toString()) {
-                            accumulated.append("\n\n🔎 Manbalar:")
+                        if (includeSources && sources.isNotEmpty() && "http" !in accumulated.toString()) {
+                            accumulated.append("\n\n🔎 Rasmiy manbalar:")
                             sources.entries.take(4).forEach { (uri, title) ->
                                 accumulated.append("\n• $title — $uri")
                             }
                             send(accumulated.toString())
-                        } else if (!useSearch && fallbackWebReport?.isNotEmpty == true && "http" !in accumulated.toString()) {
+                        } else if (includeSources && !useSearch && fallbackWebReport?.isNotEmpty == true && "http" !in accumulated.toString()) {
                             accumulated.append(webSearchClient.formatSourcesFooter(fallbackWebReport))
                             send(accumulated.toString())
                         }

@@ -38,6 +38,9 @@ data class TelegramUpdateItem(
     val text: String,
     val photoFileId: String?,
     val photoMimeType: String?,
+    val audioFileId: String? = null,
+    val audioMimeType: String? = null,
+    val isVoiceMessage: Boolean = false,
     val businessConnectionId: String?,
     val isGroupChat: Boolean,
     val isUnsupportedMedia: Boolean = false,
@@ -168,7 +171,7 @@ class TelegramBotApiClient(
         val infoJson = executeGet(infoUrl)
         val filePath = infoJson.optJSONObject("result")?.optString("file_path")
             ?.takeIf { it.isNotBlank() }
-            ?: throw IOException("Telegram rasm fayl yo'li topilmadi.")
+            ?: throw IOException("Telegram fayl yo'li topilmadi.")
 
         val req = Request.Builder().url(fileDownloadUrl(botToken, filePath)).get().build()
         httpClient.newCall(req).execute().use { response ->
@@ -286,16 +289,48 @@ class TelegramBotApiClient(
                 }
             }
 
+            var audioFileId: String? = null
+            var audioMimeType: String? = null
+            var isVoiceMessage = false
+            if (photoFileId == null) {
+                val voiceObj = msg.optJSONObject("voice")
+                val audioObj = msg.optJSONObject("audio")
+                val videoNoteObj = msg.optJSONObject("video_note")
+                val docObj = msg.optJSONObject("document")
+                val docMime = docObj?.optString("mime_type").orEmpty()
+                when {
+                    voiceObj != null -> {
+                        audioFileId = voiceObj.optString("file_id").takeIf { it.isNotBlank() }
+                        audioMimeType = voiceObj.optString("mime_type").ifBlank { "audio/ogg" }
+                        isVoiceMessage = audioFileId != null
+                    }
+                    audioObj != null -> {
+                        audioFileId = audioObj.optString("file_id").takeIf { it.isNotBlank() }
+                        audioMimeType = audioObj.optString("mime_type").ifBlank { "audio/mpeg" }
+                        isVoiceMessage = audioFileId != null
+                    }
+                    videoNoteObj != null -> {
+                        audioFileId = videoNoteObj.optString("file_id").takeIf { it.isNotBlank() }
+                        audioMimeType = "video/mp4"
+                        isVoiceMessage = audioFileId != null
+                    }
+                    docMime.startsWith("audio/") -> {
+                        audioFileId = docObj?.optString("file_id")?.takeIf { it.isNotBlank() }
+                        audioMimeType = docMime
+                        isVoiceMessage = audioFileId != null
+                    }
+                }
+            }
+
             val rawText = msg.optString("text").takeIf { it.isNotBlank() }
                 ?: msg.optString("caption").takeIf { it.isNotBlank() }
                 ?: ""
 
-            val hasUnsupportedMedia = photoFileId == null && (
-                msg.has("voice") || msg.has("video") || msg.has("audio") ||
-                    msg.has("video_note") || msg.has("document")
+            val hasUnsupportedMedia = photoFileId == null && audioFileId == null && (
+                msg.has("video") || msg.has("document")
                 )
 
-            if (rawText.isBlank() && photoFileId == null && !hasUnsupportedMedia) continue
+            if (rawText.isBlank() && photoFileId == null && audioFileId == null && !hasUnsupportedMedia) continue
 
             val firstName = fromObj.optString("first_name", "").trim()
             val lastName = fromObj.optString("last_name", "").trim()
@@ -329,6 +364,9 @@ class TelegramBotApiClient(
                     text = rawText.trim(),
                     photoFileId = photoFileId,
                     photoMimeType = photoMimeType,
+                    audioFileId = audioFileId,
+                    audioMimeType = audioMimeType,
+                    isVoiceMessage = isVoiceMessage,
                     businessConnectionId = businessConnectionId,
                     isGroupChat = isGroup,
                     isUnsupportedMedia = hasUnsupportedMedia && rawText.isBlank(),
