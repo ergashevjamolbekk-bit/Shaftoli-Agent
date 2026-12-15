@@ -5,6 +5,7 @@ import kotlinx.coroutines.withContext
 import okhttp3.ConnectionPool
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -41,6 +42,9 @@ data class TelegramUpdateItem(
     val audioFileId: String? = null,
     val audioMimeType: String? = null,
     val isVoiceMessage: Boolean = false,
+    val videoFileId: String? = null,
+    val videoMimeType: String? = null,
+    val videoFileSizeBytes: Long = 0L,
     val businessConnectionId: String?,
     val isGroupChat: Boolean,
     val isUnsupportedMedia: Boolean = false,
@@ -65,6 +69,7 @@ class TelegramBotApiClient(
     companion object {
         private const val GROUP_ANONYMOUS_BOT_ID = 1087968824L
         private const val MAX_TELEGRAM_IMAGE_BYTES = 15 * 1024 * 1024
+        const val MAX_TELEGRAM_VIDEO_BYTES = 18 * 1024 * 1024
         const val TELEGRAM_MSG_LIMIT = 4000
 
         /**
@@ -161,7 +166,11 @@ class TelegramBotApiClient(
         executePostJson(baseUrl(botToken, "deleteWebhook"), payload)
     }
 
-    suspend fun downloadTelegramFile(botToken: String, fileId: String): ByteArray = withContext(Dispatchers.IO) {
+    suspend fun downloadTelegramFile(
+        botToken: String,
+        fileId: String,
+        maxBytes: Int = MAX_TELEGRAM_VIDEO_BYTES,
+    ): ByteArray = withContext(Dispatchers.IO) {
         val infoUrl = baseUrl(botToken, "getFile")
             .toHttpUrl()
             .newBuilder()
@@ -169,23 +178,31 @@ class TelegramBotApiClient(
             .build()
             .toString()
         val infoJson = executeGet(infoUrl)
-        val filePath = infoJson.optJSONObject("result")?.optString("file_path")
+        val resultObj = infoJson.optJSONObject("result")
+        val reportedSize = resultObj?.optLong("file_size", 0L) ?: 0L
+        if (reportedSize > maxBytes.toLong()) {
+            val mb = maxBytes / (1024 * 1024)
+            throw IOException("Media fayl hajmi juda katta (maksimal $mb MB).")
+        }
+        val filePath = resultObj?.optString("file_path")
             ?.takeIf { it.isNotBlank() }
             ?: throw IOException("Telegram fayl yo'li topilmadi.")
 
         val req = Request.Builder().url(fileDownloadUrl(botToken, filePath)).get().build()
         httpClient.newCall(req).execute().use { response ->
             if (!response.isSuccessful) {
-                throw IOException("Telegramdan rasmni yuklab bo'lmadi (HTTP ${response.code}).")
+                throw IOException("Telegramdan faylni yuklab bo'lmadi (HTTP ${response.code}).")
             }
-            val body = response.body ?: throw IOException("Bo'sh rasm javobi.")
+            val body = response.body ?: throw IOException("Bo'sh media javobi.")
             val len = body.contentLength()
-            if (len > MAX_TELEGRAM_IMAGE_BYTES) {
-                throw IOException("Rasm hajmi juda katta (maksimal 15 MB).")
+            if (len > maxBytes) {
+                val mb = maxBytes / (1024 * 1024)
+                throw IOException("Media fayl hajmi juda katta (maksimal $mb MB).")
             }
             val bytes = body.bytes()
-            if (bytes.size > MAX_TELEGRAM_IMAGE_BYTES) {
-                throw IOException("Rasm hajmi 15 MB dan oshib ketdi.")
+            if (bytes.size > maxBytes) {
+                val mb = maxBytes / (1024 * 1024)
+                throw IOException("Media fayl hajmi $mb MB dan oshib ketdi.")
             }
             bytes
         }
@@ -292,13 +309,40 @@ class TelegramBotApiClient(
             var audioFileId: String? = null
             var audioMimeType: String? = null
             var isVoiceMessage = false
+            var videoFileId: String? = null
+            var videoMimeType: String? = null
+            var videoFileSizeBytes = 0L
+
             if (photoFileId == null) {
+                val videoObj = msg.optJSONObject("video")
+                val videoNoteObj = msg.optJSONObject("video_note")
+                val animationObj = msg.optJSONObject("animation")
                 val voiceObj = msg.optJSONObject("voice")
                 val audioObj = msg.optJSONObject("audio")
-                val videoNoteObj = msg.optJSONObject("video_note")
                 val docObj = msg.optJSONObject("document")
                 val docMime = docObj?.optString("mime_type").orEmpty()
+
                 when {
+                    videoObj != null -> {
+                        videoFileId = videoObj.optString("file_id").takeIf { it.isNotBlank() }
+                        videoMimeType = videoObj.optString("mime_type").ifBlank { "video/mp4" }
+                        videoFileSizeBytes = videoObj.optLong("file_size", 0L)
+                    }
+                    videoNoteObj != null -> {
+                        videoFileId = videoNoteObj.optString("file_id").takeIf { it.isNotBlank() }
+                        videoMimeType = "video/mp4"
+                        videoFileSizeBytes = videoNoteObj.optLong("file_size", 0L)
+                    }
+                    animationObj != null -> {
+                        videoFileId = animationObj.optString("file_id").takeIf { it.isNotBlank() }
+                        videoMimeType = animationObj.optString("mime_type").ifBlank { "video/mp4" }
+                        videoFileSizeBytes = animationObj.optLong("file_size", 0L)
+                    }
+                    docMime.startsWith("video/") -> {
+                        videoFileId = docObj?.optString("file_id")?.takeIf { it.isNotBlank() }
+                        videoMimeType = docMime
+                        videoFileSizeBytes = docObj?.optLong("file_size", 0L) ?: 0L
+                    }
                     voiceObj != null -> {
                         audioFileId = voiceObj.optString("file_id").takeIf { it.isNotBlank() }
                         audioMimeType = voiceObj.optString("mime_type").ifBlank { "audio/ogg" }
@@ -307,11 +351,6 @@ class TelegramBotApiClient(
                     audioObj != null -> {
                         audioFileId = audioObj.optString("file_id").takeIf { it.isNotBlank() }
                         audioMimeType = audioObj.optString("mime_type").ifBlank { "audio/mpeg" }
-                        isVoiceMessage = audioFileId != null
-                    }
-                    videoNoteObj != null -> {
-                        audioFileId = videoNoteObj.optString("file_id").takeIf { it.isNotBlank() }
-                        audioMimeType = "video/mp4"
                         isVoiceMessage = audioFileId != null
                     }
                     docMime.startsWith("audio/") -> {
@@ -326,11 +365,10 @@ class TelegramBotApiClient(
                 ?: msg.optString("caption").takeIf { it.isNotBlank() }
                 ?: ""
 
-            val hasUnsupportedMedia = photoFileId == null && audioFileId == null && (
-                msg.has("video") || msg.has("document")
-                )
+            val hasUnsupportedMedia = photoFileId == null && audioFileId == null && videoFileId == null &&
+                msg.has("document")
 
-            if (rawText.isBlank() && photoFileId == null && audioFileId == null && !hasUnsupportedMedia) continue
+            if (rawText.isBlank() && photoFileId == null && audioFileId == null && videoFileId == null && !hasUnsupportedMedia) continue
 
             val firstName = fromObj.optString("first_name", "").trim()
             val lastName = fromObj.optString("last_name", "").trim()
@@ -367,6 +405,9 @@ class TelegramBotApiClient(
                     audioFileId = audioFileId,
                     audioMimeType = audioMimeType,
                     isVoiceMessage = isVoiceMessage,
+                    videoFileId = videoFileId,
+                    videoMimeType = videoMimeType,
+                    videoFileSizeBytes = videoFileSizeBytes,
                     businessConnectionId = businessConnectionId,
                     isGroupChat = isGroup,
                     isUnsupportedMedia = hasUnsupportedMedia && rawText.isBlank(),
@@ -478,5 +519,71 @@ class TelegramBotApiClient(
                 businessConnectionId = businessConnectionId,
             )
         }
+    }
+
+    suspend fun sendPhotoBytes(
+        botToken: String,
+        chatId: Long,
+        photoBytes: ByteArray,
+        mimeType: String = "image/jpeg",
+        caption: String? = null,
+        replyToMessageId: Long? = null,
+        messageThreadId: Int? = null,
+        businessConnectionId: String? = null,
+    ): Long? = withContext(Dispatchers.IO) {
+        val ext = when {
+            "png" in mimeType.lowercase() -> "png"
+            "webp" in mimeType.lowercase() -> "webp"
+            else -> "jpg"
+        }
+        val cleanMime = if (mimeType.startsWith("image/")) mimeType else "image/jpeg"
+        val cleanCaption = caption?.trim()?.take(1000).orEmpty()
+
+        fun buildBody(includeReply: Boolean): MultipartBody {
+            return MultipartBody.Builder()
+                .setType(MultipartBody.FORM)
+                .addFormDataPart("chat_id", chatId.toString())
+                .apply {
+                    if (cleanCaption.isNotEmpty()) {
+                        addFormDataPart("caption", cleanCaption)
+                    }
+                    if (messageThreadId != null && messageThreadId > 0) {
+                        addFormDataPart("message_thread_id", messageThreadId.toString())
+                    }
+                    if (!businessConnectionId.isNullOrBlank() && businessConnectionId != "business") {
+                        addFormDataPart("business_connection_id", businessConnectionId)
+                    }
+                    if (includeReply && replyToMessageId != null && replyToMessageId > 0L) {
+                        addFormDataPart(
+                            "reply_parameters",
+                            JSONObject().apply { put("message_id", replyToMessageId) }.toString()
+                        )
+                    }
+                }
+                .addFormDataPart(
+                    "photo",
+                    "image.$ext",
+                    photoBytes.toRequestBody(cleanMime.toMediaType()),
+                )
+                .build()
+        }
+
+        val url = baseUrl(botToken, "sendPhoto")
+        val responseJson = try {
+            val req = Request.Builder().url(url).post(buildBody(includeReply = true)).build()
+            httpClient.newCall(req).execute().use { resp ->
+                parseTelegramResponse(resp.code, resp.body?.string().orEmpty())
+            }
+        } catch (e: IOException) {
+            if (replyToMessageId != null && replyToMessageId > 0L) {
+                val req = Request.Builder().url(url).post(buildBody(includeReply = false)).build()
+                httpClient.newCall(req).execute().use { resp ->
+                    parseTelegramResponse(resp.code, resp.body?.string().orEmpty())
+                }
+            } else {
+                throw e
+            }
+        }
+        responseJson.optJSONObject("result")?.optLong("message_id", 0L)?.takeIf { it > 0L }
     }
 }

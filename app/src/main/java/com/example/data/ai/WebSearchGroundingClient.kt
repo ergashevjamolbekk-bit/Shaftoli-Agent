@@ -35,6 +35,20 @@ data class WebSearchReport(
     val isNotEmpty: Boolean get() = items.isNotEmpty()
 }
 
+data class WebImageCandidate(
+    val imageUrl: String,
+    val title: String,
+    val sourceDomain: String,
+    val pageUrl: String = "",
+    val score: Int = 0,
+)
+
+data class DownloadedWebImage(
+    val bytes: ByteArray,
+    val mimeType: String,
+    val candidate: WebImageCandidate,
+)
+
 /**
  * Official-first live web search grounding helper:
  * 1) Filters out casual/self-referential prompts so ordinary chat doesn't trigger noisy searches.
@@ -75,6 +89,41 @@ class WebSearchGroundingClient(
             "universitet", "institut", "oliygoh", "otm", "kirish ball", "o'tish ball", "otish ball",
             "ballar", "ballari", "yo'nalish", "yonalish", "kvota", "qabul", "bakalavr", "magistratura",
             "контракт", "грант", "проходной балл", "университет", "институт", "направлен",
+        )
+
+        private val IMAGE_GEN_COMMAND_PREFIX = Regex(
+            "^/(imagine|draw|gen|art|chiz)\\b\\s*",
+            RegexOption.IGNORE_CASE,
+        )
+
+        private val IMAGE_GEN_ACTION_REGEX = Regex(
+            "(generatsiya|generate|chiz|chizib|yarat|yaratib|yasab|tasvirla|tayyorla|dizayn|render|illustration|ilustratsiya|paint|sketch|сгенерируй|нарисуй|создай|draw\\s+(me\\s+)?(a|an)?|make\\s+(me\\s+)?(a|an)?|create\\s+(me\\s+)?(a|an)?)",
+            RegexOption.IGNORE_CASE,
+        )
+
+        private val IMAGE_WORD_REGEX = Regex(
+            "(rasm|surat|foto|kartink|izobrajen|изображен|картинк|фото|image|picture|photo|pic|art|logo|avatar|poster|fon|oboy|wallpaper)",
+            RegexOption.IGNORE_CASE,
+        )
+
+        private val IMAGE_EDIT_CUE_REGEX = Regex(
+            "(o'zgartir|ozgartir|almashtir|tahrirla|anime|multfilm|pixar|3d|uslub|kiydir|qo'sh|qosh|olib tashla|edit|remix|style|cartoon|transform|измени|отредактируй|переделай)",
+            RegexOption.IGNORE_CASE,
+        )
+
+        private val IMAGE_SEARCH_COMMAND_PREFIX = Regex(
+            "^/(img|image|rasm|foto|photo)\\b\\s*",
+            RegexOption.IGNORE_CASE,
+        )
+
+        private val IMAGE_SEARCH_ACTION_REGEX = Regex(
+            "(yubor|tashla|top|topib|ber|ko'rsat|korsat|qidir|chiqar|send|find|show|get|give|look\\s+up|search|найди|покажи|пришли|отправь|скинь)",
+            RegexOption.IGNORE_CASE,
+        )
+
+        private val IMAGE_DIRECT_POSSESSIVE_REGEX = Regex(
+            "\\b(rasmi|rasmini|rasmlari|rasmlarini|surati|suratini|fotosi|fotosini|ko'rinishi|korinishi)\\b",
+            RegexOption.IGNORE_CASE,
         )
 
         private val SOURCE_REQUEST_CUES = listOf(
@@ -131,6 +180,59 @@ class WebSearchGroundingClient(
     fun isUzbekEducationQuery(rawPrompt: String): Boolean {
         val lower = normalizeUzbekQuery(rawPrompt).lowercase(Locale.ROOT)
         return UZ_EDU_QUERY_CUES.any { it in lower }
+    }
+
+    fun isImageGenerationRequest(rawPrompt: String, hasAttachedPhoto: Boolean = false): Boolean {
+        val normalized = normalizeUzbekQuery(rawPrompt).trim()
+        if (normalized.isBlank()) return false
+        if (IMAGE_GEN_COMMAND_PREFIX.containsMatchIn(normalized)) return true
+        if (hasAttachedPhoto) {
+            return IMAGE_GEN_ACTION_REGEX.containsMatchIn(normalized) ||
+                IMAGE_EDIT_CUE_REGEX.containsMatchIn(normalized)
+        }
+        val hasImageWord = IMAGE_WORD_REGEX.containsMatchIn(normalized)
+        val hasGenAction = IMAGE_GEN_ACTION_REGEX.containsMatchIn(normalized)
+        if (hasGenAction && (hasImageWord || "generatsiya" in normalized.lowercase(Locale.ROOT) || "chiz" in normalized.lowercase(Locale.ROOT) || "нарисуй" in normalized.lowercase(Locale.ROOT) || "сгенерируй" in normalized.lowercase(Locale.ROOT))) {
+            return true
+        }
+        return false
+    }
+
+    fun extractImageGenerationPrompt(rawPrompt: String): String {
+        val cleaned = normalizeUzbekQuery(rawPrompt)
+            .replace(IMAGE_GEN_COMMAND_PREFIX, "")
+            .trim()
+        return cleaned.ifBlank { "A creative, high-quality artistic illustration" }
+    }
+
+    fun isImageSearchRequest(rawPrompt: String, hasAttachedPhoto: Boolean = false): Boolean {
+        if (hasAttachedPhoto) return false
+        val normalized = normalizeUzbekQuery(rawPrompt).trim()
+        if (normalized.isBlank()) return false
+        if (isImageGenerationRequest(normalized, hasAttachedPhoto = false)) return false
+        if (IMAGE_SEARCH_COMMAND_PREFIX.containsMatchIn(normalized)) return true
+        val hasImageWord = IMAGE_WORD_REGEX.containsMatchIn(normalized)
+        if (!hasImageWord) return false
+        if (IMAGE_SEARCH_ACTION_REGEX.containsMatchIn(normalized)) return true
+        if (IMAGE_DIRECT_POSSESSIVE_REGEX.containsMatchIn(normalized)) {
+            val words = normalized.split(Regex("\\s+")).filter { it.isNotBlank() }
+            return words.size in 2..8
+        }
+        return false
+    }
+
+    fun extractImageSearchQuery(rawPrompt: String): String {
+        val fillerRegex = Regex(
+            "\\b(menga|manga|iltimos|bitta|bitda|bror|biror|bir|haqiqiy|asl|aniq|odam|odamning|narsa|narsaning|rasmini|rasmini|rasmlar|rasmlarini|rasmi|rasm|suratini|surati|surat|fotosini|fotosi|foto|ko'rinishi|korinishi|yubor|yuboring|tashla|tashlang|topib|top|ber|bering|ko'rsat|korsat|ko'rsating|qidir|chiqar|send|find|show|give|get|photo|picture|image|pic|of|me|a|an|the|найди|покажи|пришли|отправь|скинь|фото|картинку|картинка|изображение)\\b",
+            RegexOption.IGNORE_CASE,
+        )
+        val stripped = normalizeUzbekQuery(rawPrompt)
+            .replace(IMAGE_SEARCH_COMMAND_PREFIX, "")
+            .replace(Regex("[?!\"'«»]"), " ")
+            .replace(fillerRegex, " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        return stripped.ifBlank { normalizeUzbekQuery(rawPrompt).take(90) }.take(100)
     }
 
     fun needsWebSearch(rawPrompt: String): Boolean {
@@ -654,6 +756,208 @@ class WebSearchGroundingClient(
             .replace("&nbsp;", " ")
             .replace(Regex("\\s+"), " ")
             .trim()
+    }
+
+    suspend fun searchAndDownloadBestImage(rawPrompt: String): DownloadedWebImage? {
+        val searchQuery = extractImageSearchQuery(rawPrompt)
+        if (searchQuery.isBlank()) return null
+
+        val candidates = withTimeoutOrNull(5_500L) {
+            withContext(Dispatchers.IO) {
+                coroutineScope {
+                    val bingDeferred = async {
+                        runCatching { fetchBingImageCandidates(searchQuery) }.getOrDefault(emptyList())
+                    }
+                    val wikiUzDeferred = async {
+                        runCatching { fetchWikipediaPageImages("uz", searchQuery) }.getOrDefault(emptyList())
+                    }
+                    val wikiEnDeferred = async {
+                        runCatching { fetchWikipediaPageImages("en", searchQuery) }.getOrDefault(emptyList())
+                    }
+                    val commonsDeferred = async {
+                        runCatching { fetchWikimediaCommonsImages(searchQuery) }.getOrDefault(emptyList())
+                    }
+
+                    val merged = ArrayList<WebImageCandidate>()
+                    merged.addAll(bingDeferred.await())
+                    merged.addAll(wikiUzDeferred.await())
+                    merged.addAll(wikiEnDeferred.await())
+                    merged.addAll(commonsDeferred.await())
+
+                    val seen = HashSet<String>()
+                    merged
+                        .filter { it.imageUrl.startsWith("http") && seen.add(it.imageUrl) }
+                        .sortedByDescending { it.score }
+                        .take(8)
+                }
+            }
+        }.orEmpty()
+
+        if (candidates.isEmpty()) return null
+
+        return withContext(Dispatchers.IO) {
+            for (cand in candidates.take(6)) {
+                val downloaded = runCatching { downloadValidRasterImage(cand.imageUrl) }.getOrNull()
+                if (downloaded != null) {
+                    return@withContext DownloadedWebImage(
+                        bytes = downloaded.first,
+                        mimeType = downloaded.second,
+                        candidate = cand,
+                    )
+                }
+            }
+            null
+        }
+    }
+
+    internal fun parseBingImageCandidates(html: String): List<WebImageCandidate> {
+        if (html.isBlank()) return emptyList()
+        val murlRegex = Regex("""murl&quot;:&quot;(https?://[^&]+)&quot;""")
+        val titleRegex = Regex("""t&quot;:&quot;([^&]{2,120})&quot;""")
+        val urls = murlRegex.findAll(html).toList()
+        val titles = titleRegex.findAll(html).toList()
+        val out = ArrayList<WebImageCandidate>()
+        for ((idx, m) in urls.withIndex()) {
+            if (out.size >= 10) break
+            val imgUrl = m.groupValues[1].trim()
+            val low = imgUrl.lowercase(Locale.ROOT)
+            if (low.endsWith(".svg") || ".svg?" in low || low.endsWith(".gif")) continue
+            val domain = extractDomain(imgUrl)
+            val title = titles.getOrNull(idx)?.groupValues?.getOrNull(1)
+                ?.let { cleanHtmlText(it) }
+                .orEmpty()
+            val bonus = if ("wikimedia.org" in domain || "wikipedia.org" in domain) 10 else 0
+            out.add(
+                WebImageCandidate(
+                    imageUrl = imgUrl,
+                    title = title,
+                    sourceDomain = domain,
+                    score = 70 - idx + bonus,
+                )
+            )
+        }
+        return out
+    }
+
+    private fun fetchBingImageCandidates(query: String): List<WebImageCandidate> {
+        val encoded = URLEncoder.encode(query, "UTF-8")
+        val req = Request.Builder()
+            .url("https://www.bing.com/images/search?q=$encoded&adlt=moderate")
+            .header("User-Agent", USER_AGENT)
+            .header("Accept-Language", "uz-UZ,uz;q=0.9,ru;q=0.8,en;q=0.7")
+            .get()
+            .build()
+        val html = httpClient.newCall(req).execute().use { resp ->
+            if (resp.code != 200) return emptyList()
+            readBoundedUtf8(resp, 240_000)
+        }
+        return parseBingImageCandidates(html)
+    }
+
+    private fun fetchWikipediaPageImages(lang: String, query: String): List<WebImageCandidate> {
+        val encoded = URLEncoder.encode(query, "UTF-8")
+        val url = "https://$lang.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=$encoded&gsrlimit=3&prop=pageimages&piprop=thumbnail&pithumbsize=1024&format=json"
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", "ShaftoliAgent/1.0 (Android)")
+            .get()
+            .build()
+        val body = httpClient.newCall(req).execute().use { resp ->
+            if (resp.code != 200) return emptyList()
+            resp.body?.string().orEmpty()
+        }
+        val pagesObj = runCatching {
+            JSONObject(body).optJSONObject("query")?.optJSONObject("pages")
+        }.getOrNull() ?: return emptyList()
+
+        val out = ArrayList<WebImageCandidate>()
+        val keys = pagesObj.keys()
+        while (keys.hasNext()) {
+            val page = pagesObj.optJSONObject(keys.next()) ?: continue
+            val thumbUrl = page.optJSONObject("thumbnail")?.optString("source")?.trim().orEmpty()
+            if (!thumbUrl.startsWith("http") || ".svg" in thumbUrl.lowercase(Locale.ROOT)) continue
+            val title = page.optString("title").trim()
+            val idx = page.optInt("index", 5)
+            out.add(
+                WebImageCandidate(
+                    imageUrl = thumbUrl,
+                    title = title,
+                    sourceDomain = "$lang.wikipedia.org",
+                    score = 68 - idx * 3,
+                )
+            )
+        }
+        return out
+    }
+
+    private fun fetchWikimediaCommonsImages(query: String): List<WebImageCandidate> {
+        val encoded = URLEncoder.encode(query, "UTF-8")
+        val url = "https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=$encoded&gsrlimit=4&prop=imageinfo&iiprop=url|mime&iiurlwidth=1024&format=json"
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", "ShaftoliAgent/1.0 (Android)")
+            .get()
+            .build()
+        val body = httpClient.newCall(req).execute().use { resp ->
+            if (resp.code != 200) return emptyList()
+            resp.body?.string().orEmpty()
+        }
+        val pagesObj = runCatching {
+            JSONObject(body).optJSONObject("query")?.optJSONObject("pages")
+        }.getOrNull() ?: return emptyList()
+
+        val out = ArrayList<WebImageCandidate>()
+        val keys = pagesObj.keys()
+        while (keys.hasNext()) {
+            val page = pagesObj.optJSONObject(keys.next()) ?: continue
+            val info = page.optJSONArray("imageinfo")?.optJSONObject(0) ?: continue
+            val mime = info.optString("mime").lowercase(Locale.ROOT)
+            if (!mime.startsWith("image/") || "svg" in mime) continue
+            val imgUrl = info.optString("thumburl").takeIf { it.isNotBlank() }
+                ?: info.optString("url").takeIf { it.isNotBlank() }
+                ?: continue
+            out.add(
+                WebImageCandidate(
+                    imageUrl = imgUrl,
+                    title = page.optString("title").removePrefix("File:").substringBeforeLast('.'),
+                    sourceDomain = "commons.wikimedia.org",
+                    score = 58,
+                )
+            )
+        }
+        return out
+    }
+
+    private fun downloadValidRasterImage(url: String): Pair<ByteArray, String>? {
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", USER_AGENT)
+            .header("Accept", "image/jpeg,image/png,image/webp,image/*;q=0.8")
+            .get()
+            .build()
+        httpClient.newCall(req).execute().use { resp ->
+            if (resp.code != 200) return null
+            val contentType = resp.header("Content-Type").orEmpty().substringBefore(';').trim().lowercase(Locale.ROOT)
+            if (contentType.isNotBlank() && (!contentType.startsWith("image/") || "svg" in contentType || "gif" in contentType)) {
+                return null
+            }
+            val body = resp.body ?: return null
+            val maxBytes = 8 * 1024 * 1024L
+            if (body.contentLength() > maxBytes) return null
+            val source = body.source()
+            source.request(maxBytes + 1)
+            if (source.buffer.size > maxBytes) return null
+            val bytes = source.buffer.readByteArray()
+            if (bytes.size < 4096) return null
+            val resolvedMime = when {
+                contentType in setOf("image/jpeg", "image/jpg", "image/png", "image/webp") ->
+                    if (contentType == "image/jpg") "image/jpeg" else contentType
+                bytes.size >= 4 && bytes[0] == 0x89.toByte() && bytes[1] == 0x50.toByte() -> "image/png"
+                bytes.size >= 3 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte() -> "image/jpeg"
+                else -> "image/jpeg"
+            }
+            return bytes to resolvedMime
+        }
     }
 
     private fun cleanHtmlTextPreservingNewlines(raw: String): String {

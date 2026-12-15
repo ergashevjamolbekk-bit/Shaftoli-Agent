@@ -246,6 +246,29 @@ async def edit_reply(
     await context.bot.edit_message_text(**kwargs)
 
 
+async def send_photo_reply(
+    context: ContextTypes.DEFAULT_TYPE,
+    message: Message,
+    photo_bytes: bytes,
+    caption: str = "",
+) -> Message:
+    biz_id = getattr(message, "business_connection_id", None)
+    thread_id = getattr(message, "message_thread_id", None)
+    kwargs: dict[str, Any] = {
+        "chat_id": message.chat_id,
+        "photo": photo_bytes,
+    }
+    if caption:
+        kwargs["caption"] = caption[:1000]
+    if biz_id:
+        kwargs["business_connection_id"] = biz_id
+    else:
+        kwargs["reply_to_message_id"] = message.message_id
+    if thread_id:
+        kwargs["message_thread_id"] = thread_id
+    return await context.bot.send_photo(**kwargs)
+
+
 GREETING_ONLY_RE = re.compile(
     r"^(salom|assalomu\s+alaykum|va\s+alaykum\s+assalom|qalaysiz|qandaysiz|yaxshimisiz|"
     r"rahmat|raxmat|ok|xo'p|xop|tushundim|ha|yo'q|yoq|hello|hi|hey|thanks|"
@@ -693,6 +716,274 @@ async def fetch_live_web_results(
         return ranked
 
 
+IMAGE_GEN_CMD_RE = re.compile(r"^/(imagine|draw|gen|art|chiz)\b\s*", re.IGNORECASE)
+IMAGE_GEN_ACTION_RE = re.compile(
+    r"(generatsiya|generate|chiz|chizib|yarat|yaratib|yasab|tasvirla|tayyorla|dizayn|render|"
+    r"illustration|ilustratsiya|paint|sketch|сгенерируй|нарисуй|создай|"
+    r"draw\s+(?:me\s+)?(?:a|an)?|make\s+(?:me\s+)?(?:a|an)?|create\s+(?:me\s+)?(?:a|an)?)",
+    re.IGNORECASE,
+)
+IMAGE_WORD_RE = re.compile(
+    r"(rasm|surat|foto|kartink|izobrajen|изображен|картинк|фото|image|picture|photo|pic|art|logo|avatar|poster|fon|oboy|wallpaper)",
+    re.IGNORECASE,
+)
+IMAGE_EDIT_CUE_RE = re.compile(
+    r"(o'zgartir|ozgartir|almashtir|tahrirla|anime|multfilm|pixar|3d|uslub|kiydir|"
+    r"qo'sh|qosh|olib tashla|edit|remix|style|cartoon|transform|измени|отредактируй|переделай)",
+    re.IGNORECASE,
+)
+IMAGE_SEARCH_CMD_RE = re.compile(r"^/(img|image|rasm|foto|photo)\b\s*", re.IGNORECASE)
+IMAGE_SEARCH_ACTION_RE = re.compile(
+    r"(yubor|tashla|top|topib|ber|ko'rsat|korsat|qidir|chiqar|send|find|show|get|give|"
+    r"look\s+up|search|найди|покажи|пришли|отправь|скинь)",
+    re.IGNORECASE,
+)
+IMAGE_DIRECT_POSSESSIVE_RE = re.compile(
+    r"\b(rasmi|rasmini|rasmlari|rasmlarini|surati|suratini|fotosi|fotosini|ko'rinishi|korinishi)\b",
+    re.IGNORECASE,
+)
+
+
+def is_image_generation_request(raw_prompt: str, has_attached_photo: bool = False) -> bool:
+    norm = _normalize_uzbek_query(raw_prompt).strip()
+    if not norm:
+        return False
+    if IMAGE_GEN_CMD_RE.search(norm):
+        return True
+    if has_attached_photo:
+        return bool(IMAGE_GEN_ACTION_RE.search(norm) or IMAGE_EDIT_CUE_RE.search(norm))
+    low = norm.lower()
+    if IMAGE_GEN_ACTION_RE.search(norm) and (
+        IMAGE_WORD_RE.search(norm)
+        or any(k in low for k in ("generatsiya", "chiz", "нарисуй", "сгенерируй"))
+    ):
+        return True
+    return False
+
+
+def extract_image_generation_prompt(raw_prompt: str) -> str:
+    cleaned = IMAGE_GEN_CMD_RE.sub("", _normalize_uzbek_query(raw_prompt)).strip()
+    return cleaned or "A creative, high-quality artistic illustration"
+
+
+def is_image_search_request(raw_prompt: str, has_attached_photo: bool = False) -> bool:
+    if has_attached_photo:
+        return False
+    norm = _normalize_uzbek_query(raw_prompt).strip()
+    if not norm or is_image_generation_request(norm, has_attached_photo=False):
+        return False
+    if IMAGE_SEARCH_CMD_RE.search(norm):
+        return True
+    if not IMAGE_WORD_RE.search(norm):
+        return False
+    if IMAGE_SEARCH_ACTION_RE.search(norm):
+        return True
+    if IMAGE_DIRECT_POSSESSIVE_RE.search(norm):
+        return 2 <= len(norm.split()) <= 8
+    return False
+
+
+def extract_image_search_query(raw_prompt: str) -> str:
+    cleaned = IMAGE_SEARCH_CMD_RE.sub("", _normalize_uzbek_query(raw_prompt))
+    cleaned = re.sub(r'[?!"\'«»]', " ", cleaned)
+    cleaned = re.sub(
+        r"\b(menga|manga|iltimos|bitta|bitda|bror|biror|bir|haqiqiy|asl|aniq|odam|odamning|narsa|narsaning|"
+        r"rasmini|rasmlar|rasmlarini|rasmi|rasm|suratini|surati|surat|fotosini|fotosi|foto|ko'rinishi|korinishi|"
+        r"yubor|yuboring|tashla|tashlang|topib|top|ber|bering|ko'rsat|korsat|ko'rsating|qidir|chiqar|"
+        r"send|find|show|give|get|photo|picture|image|pic|of|me|a|an|the|"
+        r"найди|покажи|пришли|отправь|скинь|фото|картинку|картинка|изображение)\b",
+        " ",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return (cleaned or _normalize_uzbek_query(raw_prompt)[:90])[:100]
+
+
+async def _fetch_bing_images(session: aiohttp.ClientSession, query: str) -> list[dict[str, Any]]:
+    url = f"https://www.bing.com/images/search?q={quote_plus(query)}&adlt=moderate"
+    try:
+        async with session.get(url, headers=SEARCH_HEADERS) as resp:
+            if resp.status != 200:
+                return []
+            html = (await resp.content.read(240_000)).decode("utf-8", errors="ignore")
+    except Exception:
+        return []
+    murls = re.findall(r"murl&quot;:&quot;(https?://[^&]+)&quot;", html)
+    titles = re.findall(r"t&quot;:&quot;([^&]{2,120})&quot;", html)
+    out: list[dict[str, Any]] = []
+    for idx, img_url in enumerate(murls):
+        if len(out) >= 10:
+            break
+        low = img_url.lower()
+        if low.endswith(".svg") or ".svg?" in low or low.endswith(".gif"):
+            continue
+        domain = _extract_domain(img_url)
+        bonus = 10 if ("wikimedia.org" in domain or "wikipedia.org" in domain) else 0
+        title = _strip_html(titles[idx]) if idx < len(titles) else ""
+        out.append({"url": img_url, "title": title, "domain": domain, "score": 70 - idx + bonus})
+    return out
+
+
+async def _fetch_wiki_page_images(
+    session: aiohttp.ClientSession, lang: str, query: str
+) -> list[dict[str, Any]]:
+    url = (
+        f"https://{lang}.wikipedia.org/w/api.php?action=query&generator=search"
+        f"&gsrsearch={quote_plus(query)}&gsrlimit=3&prop=pageimages&piprop=thumbnail&pithumbsize=1024&format=json"
+    )
+    try:
+        async with session.get(url, headers={"User-Agent": "ShaftoliAgentBot/1.0"}) as resp:
+            if resp.status != 200:
+                return []
+            data = await resp.json()
+    except Exception:
+        return []
+    pages = (data.get("query") or {}).get("pages") or {}
+    out: list[dict[str, Any]] = []
+    for page in pages.values():
+        thumb = str((page.get("thumbnail") or {}).get("source", "")).strip()
+        if not thumb.startswith("http") or ".svg" in thumb.lower():
+            continue
+        out.append(
+            {
+                "url": thumb,
+                "title": str(page.get("title", "")).strip(),
+                "domain": f"{lang}.wikipedia.org",
+                "score": 68 - int(page.get("index", 5)) * 3,
+            }
+        )
+    return out
+
+
+async def _fetch_commons_images(session: aiohttp.ClientSession, query: str) -> list[dict[str, Any]]:
+    url = (
+        "https://commons.wikimedia.org/w/api.php?action=query&generator=search"
+        f"&gsrnamespace=6&gsrsearch={quote_plus(query)}&gsrlimit=4&prop=imageinfo&iiprop=url|mime&iiurlwidth=1024&format=json"
+    )
+    try:
+        async with session.get(url, headers={"User-Agent": "ShaftoliAgentBot/1.0"}) as resp:
+            if resp.status != 200:
+                return []
+            data = await resp.json()
+    except Exception:
+        return []
+    pages = (data.get("query") or {}).get("pages") or {}
+    out: list[dict[str, Any]] = []
+    for page in pages.values():
+        info = ((page.get("imageinfo") or [{}])[0]) or {}
+        mime = str(info.get("mime", "")).lower()
+        if not mime.startswith("image/") or "svg" in mime:
+            continue
+        img_url = str(info.get("thumburl") or info.get("url") or "").strip()
+        if not img_url.startswith("http"):
+            continue
+        out.append(
+            {
+                "url": img_url,
+                "title": str(page.get("title", "")).replace("File:", "").rsplit(".", 1)[0],
+                "domain": "commons.wikimedia.org",
+                "score": 58,
+            }
+        )
+    return out
+
+
+async def search_and_download_best_image(raw_prompt: str) -> tuple[bytes, dict[str, Any]] | None:
+    query = extract_image_search_query(raw_prompt)
+    if not query:
+        return None
+    timeout = aiohttp.ClientTimeout(total=8.0)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        b_res, wu_res, we_res, cm_res = await asyncio.gather(
+            asyncio.wait_for(_fetch_bing_images(session, query), timeout=3.5),
+            asyncio.wait_for(_fetch_wiki_page_images(session, "uz", query), timeout=2.5),
+            asyncio.wait_for(_fetch_wiki_page_images(session, "en", query), timeout=2.5),
+            asyncio.wait_for(_fetch_commons_images(session, query), timeout=2.5),
+            return_exceptions=True,
+        )
+        merged: list[dict[str, Any]] = []
+        for batch in (b_res, wu_res, we_res, cm_res):
+            if isinstance(batch, list):
+                merged.extend(batch)
+        seen: set[str] = set()
+        candidates: list[dict[str, Any]] = []
+        for item in sorted(merged, key=lambda x: x["score"], reverse=True):
+            u = item["url"]
+            if u.startswith("http") and u not in seen:
+                seen.add(u)
+                candidates.append(item)
+        for cand in candidates[:6]:
+            try:
+                async with session.get(cand["url"], headers=SEARCH_HEADERS, allow_redirects=True) as resp:
+                    if resp.status != 200:
+                        continue
+                    ctype = resp.headers.get("Content-Type", "").split(";")[0].strip().lower()
+                    if ctype and (not ctype.startswith("image/") or "svg" in ctype or "gif" in ctype):
+                        continue
+                    raw_bytes = await resp.content.read(8 * 1024 * 1024)
+                    if len(raw_bytes) >= 4096:
+                        return raw_bytes, cand
+            except Exception:
+                continue
+    return None
+
+
+async def generate_image_reply(
+    prompt: str,
+    input_image_b64: str | None = None,
+    input_image_mime: str | None = None,
+) -> bytes:
+    if _is_gemini_native_base_url():
+        base_root = re.sub(r"/openai/?$", "", AI_BASE_URL.rstrip("/"))
+        url = f"{base_root}/models/gemini-nano-banana-2.1:generateContent?key={AI_API_KEY}"
+        parts: list[dict[str, Any]] = []
+        if input_image_b64:
+            parts.append(
+                {
+                    "inline_data": {
+                        "mime_type": input_image_mime or "image/jpeg",
+                        "data": input_image_b64,
+                    }
+                }
+            )
+        parts.append({"text": prompt.strip()})
+        payload = {
+            "contents": [{"role": "user", "parts": parts}],
+            "generationConfig": {"responseModalities": ["IMAGE"]},
+        }
+        timeout = aiohttp.ClientTimeout(total=62.0)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(url, json=payload) as resp:
+                if resp.status != 200:
+                    err = await resp.text()
+                    raise RuntimeError(f"Rasm generatsiya xatosi (HTTP {resp.status}): {err[:180]}")
+                root = await resp.json()
+        resp_parts = ((root.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
+        for p in resp_parts:
+            inline = p.get("inlineData") or p.get("inline_data") or {}
+            b64_data = inline.get("data")
+            if b64_data:
+                return base64.b64decode(b64_data)
+        raise RuntimeError("AI model rasm ma'lumotini qaytarmadi.")
+
+    if "openai.com" in AI_BASE_URL.lower():
+        res = await ai_client.images.generate(
+            model="gpt-image-1",
+            prompt=prompt.strip(),
+            size="1024x1024",
+            n=1,
+        )
+        item = res.data[0]
+        if getattr(item, "b64_json", None):
+            return base64.b64decode(item.b64_json)
+        if getattr(item, "url", None):
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30.0)) as session:
+                async with session.get(item.url) as dl:
+                    return await dl.read()
+    raise RuntimeError("Rasm generatsiyasi uchun Gemini API yoki OpenAI provayderidan foydalaning.")
+
+
 async def stream_ai_text_to_telegram(
     delta_iter: Any,
     context: ContextTypes.DEFAULT_TYPE,
@@ -1044,11 +1335,12 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await send_reply(
         context,
         msg,
-        "Salom! Men bulutli serverda 24/7 ishlaydigan AI assistentman.\n\n"
-        "• Matnli savol yozing, rasm yoki ovozli xabar yuboring — tezda javob beraman.\n"
-        "• Suhbat tarixini eslab qolaman.\n"
+        "Salom! Men bulutli serverda 24/7 ishlaydigan ko'p funksiyali AI assistentman.\n\n"
+        "• Matn, ovozli xabar, rasm va videolarni tushunaman.\n"
+        "• Biror odam yoki narsa rasmini yubor desangiz — topib yuboraman.\n"
+        "• Rasm generatsiya qil desangiz — AI rasm yaratib beraman.\n"
         "• /reset — suhbat tarixini tozalash\n"
-        "• /help — yordam",
+        "• /help — imkoniyatlar",
     )
 
 
@@ -1060,9 +1352,9 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         context,
         msg,
         "Buyruqlar va imkoniyatlar:\n"
-        "• Oddiy matn yuboring — jonli AI javob qaytaraman.\n"
-        "• Ovozli xabar yoki audio yuboring — tinglab tushunib javob beraman.\n"
-        "• Rasm yuboring (izoh bilan yoki izohsiz) — tahlil qilib beraman.\n"
+        "• Matn, ovozli xabar, rasm yoki video yuboring — darhol tushunib javob beraman.\n"
+        "• \"Alisher Navoiy rasmini yubor\" — internetdan rasm topib yuboraman.\n"
+        "• \"Tog'lar ustida quyosh chiqishi rasmini generatsiya qil\" — yangi rasm chizib beraman.\n"
         "• /reset — yangi mavzu boshlash uchun xotirani tozalaydi.",
     )
 
@@ -1080,10 +1372,36 @@ def _extract_audio_descriptor(message: Message) -> tuple[str, str] | None:
         return message.voice.file_id, (message.voice.mime_type or "audio/ogg")
     if message.audio:
         return message.audio.file_id, (message.audio.mime_type or "audio/mpeg")
-    if message.video_note:
-        return message.video_note.file_id, "video/mp4"
     if message.document and message.document.mime_type and message.document.mime_type.startswith("audio/"):
         return message.document.file_id, message.document.mime_type
+    return None
+
+
+def _extract_video_descriptor(message: Message) -> tuple[str, str, int] | None:
+    if message.video:
+        return (
+            message.video.file_id,
+            (message.video.mime_type or "video/mp4"),
+            int(message.video.file_size or 0),
+        )
+    if message.video_note:
+        return (
+            message.video_note.file_id,
+            "video/mp4",
+            int(message.video_note.file_size or 0),
+        )
+    if message.animation:
+        return (
+            message.animation.file_id,
+            (message.animation.mime_type or "video/mp4"),
+            int(message.animation.file_size or 0),
+        )
+    if message.document and message.document.mime_type and message.document.mime_type.startswith("video/"):
+        return (
+            message.document.file_id,
+            message.document.mime_type,
+            int(message.document.file_size or 0),
+        )
     return None
 
 
@@ -1099,16 +1417,25 @@ async def handle_text_photo_or_voice(update: Update, context: ContextTypes.DEFAU
     if not should_process_message(message, context.bot.username or ""):
         return
 
-    has_photo = bool(message.photo)
-    audio_info = _extract_audio_descriptor(message)
+    has_photo = bool(message.photo) or bool(
+        message.document and message.document.mime_type and message.document.mime_type.startswith("image/")
+    )
+    video_info = _extract_video_descriptor(message)
+    audio_info = None if (has_photo or video_info is not None) else _extract_audio_descriptor(message)
     raw_text = (message.text or message.caption or "").strip()
-    if not raw_text and not has_photo and audio_info is None:
+    if not raw_text and not has_photo and video_info is None and audio_info is None:
+        if message.document or message.sticker:
+            await handle_unsupported(update, context)
         return
 
     user_prompt = raw_text or (
         "Ushbu rasmni batafsil tahlil qilib tushuntirib ber."
         if has_photo
-        else "Ushbu ovozli xabarni tinglab, foydalanuvchi tilda aniq va foydali javob ber."
+        else (
+            "Ushbu videodagi tasvirlar, voqealar, yozuvlar va ovozni tahlil qilib aniq tushuntirib ber."
+            if video_info is not None
+            else "Ushbu ovozli xabarni tinglab, foydalanuvchi tilda aniq va foydali javob ber."
+        )
     )
     c_key = chat_key_for(message)
     lock = chat_locks[c_key]
@@ -1129,18 +1456,63 @@ async def handle_text_photo_or_voice(update: Update, context: ContextTypes.DEFAU
                 )
 
             image_b64: str | None = None
-            audio_b64: str | None = None
-            audio_mime: str | None = None
+            image_mime: str | None = None
+            media_b64: str | None = None
+            media_mime: str | None = None
             history_note = user_prompt
 
-            if audio_info is not None:
+            if video_info is not None:
+                v_file_id, v_mime, v_size = video_info
+                if v_size > 18 * 1024 * 1024:
+                    await send_reply(
+                        context,
+                        message,
+                        "Video hajmi juda katta (maksimal 18 MB). Iltimos, qisqaroq video yuboring.",
+                    )
+                    return
+                tg_video = await context.bot.get_file(v_file_id)
+                raw_video_bytes = bytes(await tg_video.download_as_bytearray())
+                if len(raw_video_bytes) > 18 * 1024 * 1024:
+                    await send_reply(
+                        context,
+                        message,
+                        "Video hajmi 18 MB dan oshib ketdi. Kichikroq video yuboring.",
+                    )
+                    return
+                if _is_gemini_native_base_url():
+                    media_b64 = base64.b64encode(raw_video_bytes).decode("ascii")
+                    media_mime = v_mime
+                    history_note = f"[Video yuborildi] {raw_text}".strip()
+                elif "openrouter.ai" in AI_BASE_URL.lower():
+                    await send_reply(
+                        context,
+                        message,
+                        "OpenRouter orqali videoni tushunish qo'llab-quvvatlanmaydi. Videolar uchun Gemini API ishlating.",
+                    )
+                    return
+                else:
+                    transcript = await transcribe_audio_bytes(raw_video_bytes, v_mime)
+                    if not transcript:
+                        await send_reply(
+                            context,
+                            message,
+                            "Videodan nutq aniqlanmadi. To'liq vizual video tahlili uchun Gemini API ishlating.",
+                        )
+                        return
+                    user_prompt = (
+                        f"{raw_text}\n\n[Videodagi nutq matni]: {transcript}"
+                        if raw_text
+                        else transcript
+                    )
+                    history_note = f"[Video nutqi]: {transcript}"
+            elif audio_info is not None:
                 audio_file_id, detected_mime = audio_info
                 tg_audio = await context.bot.get_file(audio_file_id)
                 raw_audio_bytes = bytes(await tg_audio.download_as_bytearray())
 
                 if _is_gemini_native_base_url():
-                    audio_b64 = base64.b64encode(raw_audio_bytes).decode("ascii")
-                    audio_mime = detected_mime
+                    media_b64 = base64.b64encode(raw_audio_bytes).decode("ascii")
+                    media_mime = detected_mime
                     history_note = f"[Ovozli xabar yuborildi] {raw_text}".strip()
                 elif "openrouter.ai" in AI_BASE_URL.lower():
                     await send_reply(
@@ -1165,13 +1537,70 @@ async def handle_text_photo_or_voice(update: Update, context: ContextTypes.DEFAU
                         else transcript
                     )
                     history_note = f"[Ovoz]: {transcript}"
-            elif has_photo and message.photo:
-                largest_photo = message.photo[-1]
-                tg_file = await context.bot.get_file(largest_photo.file_id)
+            elif has_photo:
+                if message.photo:
+                    tg_file = await context.bot.get_file(message.photo[-1].file_id)
+                    image_mime = "image/jpeg"
+                else:
+                    tg_file = await context.bot.get_file(message.document.file_id)
+                    image_mime = message.document.mime_type or "image/jpeg"
                 raw_bytes = bytes(await tg_file.download_as_bytearray())
                 image_b64 = base64.b64encode(raw_bytes).decode("ascii")
                 history_note = f"[Rasm yuborildi] {user_prompt}"
 
+            if audio_info is None and video_info is None and is_image_generation_request(
+                user_prompt, has_attached_photo=bool(image_b64)
+            ):
+                gen_prompt = extract_image_generation_prompt(user_prompt)
+                try:
+                    await context.bot.send_chat_action(
+                        chat_id=message.chat_id,
+                        action=ChatAction.UPLOAD_PHOTO,
+                        **({"business_connection_id": biz_id} if biz_id else {}),
+                    )
+                except TelegramError:
+                    pass
+                img_out = await asyncio.wait_for(
+                    generate_image_reply(gen_prompt, image_b64, image_mime),
+                    timeout=64.0,
+                )
+                await send_photo_reply(context, message, img_out, caption=f"🎨 {gen_prompt[:220]}")
+                history.append(c_key, "user", history_note)
+                history.append(c_key, "assistant", f"[Yaratilgan rasm] {gen_prompt}")
+                return
+
+            if not image_b64 and audio_info is None and video_info is None and is_image_search_request(
+                user_prompt, has_attached_photo=False
+            ):
+                search_q = extract_image_search_query(user_prompt)
+                try:
+                    await context.bot.send_chat_action(
+                        chat_id=message.chat_id,
+                        action=ChatAction.UPLOAD_PHOTO,
+                        **({"business_connection_id": biz_id} if biz_id else {}),
+                    )
+                except TelegramError:
+                    pass
+                found = await search_and_download_best_image(user_prompt)
+                if found is not None:
+                    img_bytes, cand = found
+                    title_part = cand.get("title") or search_q
+                    caption = (
+                        f"🖼 {title_part[:180]}\nManba: {cand['url'][:200]}"
+                        if user_requested_sources(user_prompt)
+                        else f"🖼 {title_part[:220]}"
+                    )
+                    await send_photo_reply(context, message, img_bytes, caption=caption)
+                    history.append(c_key, "user", history_note)
+                    history.append(c_key, "assistant", f"[Rasm yuborildi] {title_part}")
+                else:
+                    not_found = f'😔 "{search_q}" bo\'yicha mos rasm topa olmadim. Aniqroq nom yozib ko\'ring.'
+                    await send_reply(context, message, not_found)
+                    history.append(c_key, "user", history_note)
+                    history.append(c_key, "assistant", not_found)
+                return
+
+            turn_timeout = 64.0 if video_info is not None else 42.0
             answer = await asyncio.wait_for(
                 stream_ai_answer(
                     chat_key=c_key,
@@ -1179,10 +1608,10 @@ async def handle_text_photo_or_voice(update: Update, context: ContextTypes.DEFAU
                     image_b64=image_b64,
                     context=context,
                     source_message=message,
-                    audio_b64=audio_b64,
-                    audio_mime=audio_mime,
+                    audio_b64=media_b64,
+                    audio_mime=media_mime,
                 ),
-                timeout=42.0,
+                timeout=turn_timeout,
             )
 
             history.append(c_key, "user", history_note)
@@ -1204,7 +1633,7 @@ async def handle_text_photo_or_voice(update: Update, context: ContextTypes.DEFAU
                 await send_reply(
                     context,
                     message,
-                    "Kechirasiz, AI bilan bog'lanishda vaqtinchalik xatolik yuz berdi. Birozdan so'ng qayta urinib ko'ring.",
+                    f"Kechirasiz, xatolik yuz berdi: {str(exc)[:180]}",
                 )
             except TelegramError:
                 pass
@@ -1221,7 +1650,7 @@ async def handle_unsupported(update: Update, context: ContextTypes.DEFAULT_TYPE)
     await send_reply(
         context,
         msg,
-        "Hozircha matn, ovozli xabar va rasmlarni tushunaman. Iltimos, savolingizni shu ko'rinishda yuboring.",
+        "Hozircha matn, ovozli xabar, rasm va videolarni tushunaman. Iltimos, savolingizni shu ko'rinishlarda yuboring.",
     )
 
 
@@ -1251,8 +1680,10 @@ def build_application() -> Application:
                 | filters.PHOTO
                 | filters.VOICE
                 | filters.AUDIO
+                | filters.VIDEO
                 | filters.VIDEO_NOTE
-                | filters.Document.AUDIO
+                | filters.ANIMATION
+                | filters.Document.ALL
             )
             & ~filters.COMMAND,
             handle_text_photo_or_voice,
@@ -1260,8 +1691,7 @@ def build_application() -> Application:
     )
     app.add_handler(
         MessageHandler(
-            ((filters.Document.ALL & ~filters.Document.AUDIO) | filters.VIDEO | filters.Sticker.ALL)
-            & ~filters.COMMAND,
+            filters.Sticker.ALL & ~filters.COMMAND,
             handle_unsupported,
         )
     )

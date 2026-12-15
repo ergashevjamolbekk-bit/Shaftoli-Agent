@@ -171,4 +171,47 @@ class WebSearchGroundingTest {
         assertTrue(excerpt.contains("137.2"))
         assertTrue(excerpt.contains("158.9"))
     }
+
+    @Test
+    fun `image generation vs image search intents route accurately`() {
+        assertTrue(client.isImageSearchRequest("Alisher Navoiy rasmini yubor"))
+        assertTrue(client.isImageSearchRequest("Menga iPhone 16 Pro Max rasmini topib ber"))
+        assertTrue(client.isImageSearchRequest("Ilon Mask rasmi"))
+        assertTrue(client.isImageSearchRequest("/rasm Samarqand Registon"))
+        assertFalse(client.isImageSearchRequest("Alisher Navoiy rasmini chizib ber"))
+        assertFalse(client.isImageSearchRequest("Bu rasmda nima bor?", hasAttachedPhoto = true))
+
+        assertTrue(client.isImageGenerationRequest("Kosmosa uchayotgan mashina rasmini generatsiya qil"))
+        assertTrue(client.isImageGenerationRequest("Futbolchi portretini chizib ber"))
+        assertTrue(client.isImageGenerationRequest("/imagine sunset over Samarkand"))
+        assertTrue(client.isImageGenerationRequest("Buni anime uslubiga o'zgartir", hasAttachedPhoto = true))
+        assertFalse(client.isImageGenerationRequest("Ilon Mask rasmini yubor"))
+        assertFalse(client.isImageGenerationRequest("Bugun ob-havo qanday?"))
+    }
+
+    @Test
+    fun `extractImageSearchQuery and parseBingImageCandidates extract clean subject and valid raster urls`() {
+        assertEquals(
+            "Alisher Navoiy",
+            client.extractImageSearchQuery("Menga Alisher Navoiy rasmini topib yubor")
+        )
+        assertEquals(
+            "iPhone 16 Pro Max",
+            client.extractImageSearchQuery("iPhone 16 Pro Max rasmini tashla")
+        )
+
+        val bingSample = """
+            <div>
+              murl&quot;:&quot;https://example.com/vector.svg&quot; t&quot;:&quot;Skip SVG&quot;
+              murl&quot;:&quot;https://upload.wikimedia.org/wikipedia/commons/a/ab/Alisher_Navoiy.jpg&quot; t&quot;:&quot;Alisher Navoiy portreti&quot;
+            </div>
+        """.trimIndent()
+        val parsed = client.parseBingImageCandidates(bingSample)
+        assertEquals(1, parsed.size)
+        assertEquals(
+            "https://upload.wikimedia.org/wikipedia/commons/a/ab/Alisher_Navoiy.jpg",
+            parsed[0].imageUrl
+        )
+        assertEquals("Alisher Navoiy portreti", parsed[0].title)
+    }
 }

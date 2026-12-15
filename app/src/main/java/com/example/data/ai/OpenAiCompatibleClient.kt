@@ -290,12 +290,15 @@ class OpenAiCompatibleClient(
             val mime = imageMimeType?.takeIf {
                 it.startsWith("image/") || it.startsWith("audio/") || it.startsWith("video/")
             } ?: "image/jpeg"
-            val isAudioOrVoice = mime.startsWith("audio/") || mime == "video/mp4"
             val promptText = if (imageBytes != null && imageBytes.isNotEmpty()) {
-                if (isAudioOrVoice) {
-                    userText.ifBlank { "Ovozli xabarni tinglab, aytilgan fikr yoki savolga to'g'ridan-to'g'ri va aniq javob bering." }
-                } else {
-                    userText.ifBlank { "Ushbu rasmni batafsil tahlil qilib tushuntirib ber." }
+                when {
+                    mime.startsWith("video/") -> userText.ifBlank {
+                        "Foydalanuvchi video yubordi. Videodagi tasvirlar, harakatlar, yozuvlar va ovozni tahlil qilib aniq tushuntirib bering."
+                    }
+                    mime.startsWith("audio/") -> userText.ifBlank {
+                        "Ovozli xabarni tinglab, aytilgan fikr yoki savolga to'g'ridan-to'g'ri va aniq javob bering."
+                    }
+                    else -> userText.ifBlank { "Ushbu rasmni batafsil tahlil qilib tushuntirib ber." }
                 }
             } else if (preloadedEduReport?.isNotEmpty == true) {
                 "${webSearchClient.formatPromptContext(preloadedEduReport)}\n\nFoydalanuvchi savoli: ${userText.take(3000)}"
@@ -500,6 +503,150 @@ class OpenAiCompatibleClient(
                 }
                 throw failure ?: IOException("Gemini API javob qaytarmadi.")
             }
+        }
+    }
+
+    suspend fun generateImageGeminiNative(
+        apiKey: String,
+        baseUrl: String,
+        prompt: String,
+        inputImageBytes: ByteArray? = null,
+        inputImageMimeType: String? = null,
+    ): Pair<ByteArray, String> = withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        require(cleanKey.isNotBlank() && !cleanKey.startsWith("REPLACE")) {
+            "Gemini API kaliti kiritilmagan."
+        }
+        val cleanBase = baseUrl.trim().trimEnd('/')
+            .ifBlank { "https://generativelanguage.googleapis.com/v1beta" }
+
+        val parts = JSONArray().apply {
+            if (inputImageBytes != null && inputImageBytes.isNotEmpty()) {
+                val b64 = Base64.encodeToString(inputImageBytes, Base64.NO_WRAP)
+                put(
+                    JSONObject().apply {
+                        put(
+                            "inline_data",
+                            JSONObject().apply {
+                                put("mime_type", inputImageMimeType?.ifBlank { "image/jpeg" } ?: "image/jpeg")
+                                put("data", b64)
+                            }
+                        )
+                    }
+                )
+            }
+            put(JSONObject().apply { put("text", prompt.trim()) })
+        }
+
+        val payload = JSONObject().apply {
+            put(
+                "contents",
+                JSONArray().apply {
+                    put(
+                        JSONObject().apply {
+                            put("role", "user")
+                            put("parts", parts)
+                        }
+                    )
+                }
+            )
+            put(
+                "generationConfig",
+                JSONObject().apply {
+                    put("responseModalities", JSONArray().put("IMAGE"))
+                }
+            )
+        }
+
+        val imageClient = httpClient.newBuilder()
+            .readTimeout(65, TimeUnit.SECONDS)
+            .build()
+
+        val req = Request.Builder()
+            .url("$cleanBase/models/gemini-nano-banana-2.1:generateContent")
+            .addHeader("x-goog-api-key", cleanKey)
+            .addHeader("Content-Type", "application/json")
+            .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+
+        imageClient.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                val parsedMsg = runCatching {
+                    JSONObject(raw).optJSONObject("error")?.optString("message")
+                }.getOrNull()?.takeIf { it.isNotBlank() }
+                throw IOException(parsedMsg ?: "Rasm generatsiya xatoligi (HTTP ${resp.code})")
+            }
+            val root = JSONObject(raw)
+            val respParts = root.optJSONArray("candidates")
+                ?.optJSONObject(0)
+                ?.optJSONObject("content")
+                ?.optJSONArray("parts")
+                ?: throw IOException("Gemini rasm javobi bo'sh keldi.")
+            for (i in 0 until respParts.length()) {
+                val p = respParts.optJSONObject(i) ?: continue
+                val inline = p.optJSONObject("inlineData") ?: p.optJSONObject("inline_data") ?: continue
+                val b64 = inline.optString("data")
+                if (b64.isNotBlank()) {
+                    val mime = inline.optString("mimeType").ifBlank {
+                        inline.optString("mime_type").ifBlank { "image/png" }
+                    }
+                    return@withContext Base64.decode(b64, Base64.DEFAULT) to mime
+                }
+            }
+            throw IOException("AI model rasm ma'lumotini qaytarmadi.")
+        }
+    }
+
+    suspend fun generateImageOpenAi(
+        apiKey: String,
+        baseUrl: String,
+        prompt: String,
+    ): Pair<ByteArray, String> = withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        require(cleanKey.isNotBlank() && !cleanKey.startsWith("REPLACE")) {
+            "API kaliti kiritilmagan."
+        }
+        val cleanBase = baseUrl.trim().trimEnd('/').ifBlank { "https://api.openai.com/v1" }
+        val imageClient = httpClient.newBuilder().readTimeout(65, TimeUnit.SECONDS).build()
+
+        val payload = JSONObject().apply {
+            put("model", "gpt-image-1")
+            put("prompt", prompt.trim())
+            put("n", 1)
+            put("size", "1024x1024")
+        }
+        val req = Request.Builder()
+            .url("$cleanBase/images/generations")
+            .addHeader("Authorization", "Bearer $cleanKey")
+            .addHeader("Content-Type", "application/json")
+            .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+
+        imageClient.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                val parsedMsg = runCatching {
+                    JSONObject(raw).optJSONObject("error")?.optString("message")
+                }.getOrNull()?.takeIf { it.isNotBlank() }
+                throw IOException(parsedMsg ?: "Rasm generatsiya xatoligi (HTTP ${resp.code})")
+            }
+            val item = JSONObject(raw).optJSONArray("data")?.optJSONObject(0)
+                ?: throw IOException("Rasm javobi bo'sh qaytdi.")
+            val b64 = item.optString("b64_json")
+            if (b64.isNotBlank()) {
+                return@withContext Base64.decode(b64, Base64.DEFAULT) to "image/png"
+            }
+            val imgUrl = item.optString("url")
+            if (imgUrl.startsWith("http")) {
+                val dlReq = Request.Builder().url(imgUrl).get().build()
+                imageClient.newCall(dlReq).execute().use { dlResp ->
+                    if (!dlResp.isSuccessful) throw IOException("Yaratilgan rasmni yuklab bo'lmadi.")
+                    val bytes = dlResp.body?.bytes() ?: throw IOException("Bo'sh rasm.")
+                    return@withContext bytes to "image/png"
+                }
+            }
+            throw IOException("Rasm URL yoki base64 topilmadi.")
         }
     }
 

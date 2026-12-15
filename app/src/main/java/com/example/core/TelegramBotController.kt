@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import com.example.BuildConfig
 import com.example.data.ai.OpenAiCompatibleClient
+import com.example.data.ai.WebSearchGroundingClient
 import com.example.data.ai.WorkspaceAiAgent
 import com.example.data.repository.TelegramBotApiClient
 import com.example.data.repository.TelegramBotAuthException
@@ -128,12 +129,13 @@ object TelegramBotController {
     private const val MIN_FIRST_STREAM_CHARS = 24
     private const val MIN_STREAM_EDIT_DELTA_CHARS = 32
     private const val MAX_SINGLE_MESSAGE_CHARS = 3900
-    private const val PER_MESSAGE_TURN_TIMEOUT_MS = 40_000L
+    private const val PER_MESSAGE_TURN_TIMEOUT_MS = 65_000L
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val api = TelegramBotApiClient()
     private val aiAgent = WorkspaceAiAgent()
     private val openAiClient = OpenAiCompatibleClient()
+    private val webSearchClient = WebSearchGroundingClient()
     private val healthClient = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
@@ -609,12 +611,14 @@ object TelegramBotController {
         snapshotHistory: List<Pair<String, String>>,
         imgBytes: ByteArray?,
         audioBytes: ByteArray? = null,
+        videoBytes: ByteArray? = null,
         effectiveUserText: String = item.text,
     ): Flow<String> {
         val todayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
-        val mediaBytes = imgBytes ?: audioBytes
+        val mediaBytes = imgBytes ?: videoBytes ?: audioBytes
         val mediaMime = when {
             imgBytes != null -> item.photoMimeType
+            videoBytes != null -> item.videoMimeType
             audioBytes != null -> item.audioMimeType
             else -> null
         }
@@ -681,6 +685,17 @@ object TelegramBotController {
                 botPersonaPrompt = cfg.personaPrompt,
                 languageCode = "uz",
             )
+            videoBytes != null -> aiAgent.streamTelegramVideoReply(
+                senderName = item.senderName,
+                chatTitle = item.chatTitle,
+                isGroupChat = item.isGroupChat,
+                videoBytes = videoBytes,
+                videoMimeType = item.videoMimeType ?: "video/mp4",
+                captionPrompt = effectiveUserText,
+                chatHistory = snapshotHistory,
+                botPersonaPrompt = cfg.personaPrompt,
+                languageCode = "uz",
+            )
             audioBytes != null -> aiAgent.streamTelegramAudioReply(
                 senderName = item.senderName,
                 chatTitle = item.chatTitle,
@@ -724,6 +739,7 @@ object TelegramBotController {
         var displayUserText = buildString {
             when {
                 item.photoFileId != null -> append("[Rasm] ")
+                item.videoFileId != null -> append("[Video] ")
                 item.audioFileId != null -> append("[Ovozli xabar] ")
                 item.isUnsupportedMedia -> append("[Media] ")
             }
@@ -731,6 +747,7 @@ object TelegramBotController {
                 item.text.ifBlank {
                     when {
                         item.photoFileId != null -> "(Matnsiz rasm)"
+                        item.videoFileId != null -> "(Video xabar)"
                         item.audioFileId != null -> "(Ovozli xabar)"
                         else -> "(Media fayl)"
                     }
@@ -770,12 +787,11 @@ object TelegramBotController {
                     return
                 }
                 "/start" -> {
-                    val reply = "Salom, ${item.senderName}! 👋 Men sun'iy intellekt bilan ishlaydigan tezkor botman.\n\n" +
-                        "Menga istalgan savolingizni yozing yoki rasm yuboring — darhol tushunib, mazmunli javob beraman. " +
-                        "Suhbat davomida oldingi xabarlaringizni eslab qolaman.\n\n" +
+                    val reply = "Salom, ${item.senderName}! 👋 Men sun'iy intellekt bilan ishlaydigan ko'p funksiyali botman.\n\n" +
+                        "Menga savol yozing, rasm, video yoki ovozli xabar yuboring — darhol tushunib javob beraman. Shuningdek, xohlagan odam/narsa rasmini topib yuborishim yoki yangi rasm generatsiya qilib berishim mumkin!\n\n" +
                         "Buyruqlar:\n" +
                         "/reset — suhbat tarixini tozalash\n" +
-                        "/help — yordam"
+                        "/help — imkoniyatlar"
                     val sendRes = runCatching {
                         api.sendMessage(token, item.chatId, reply, replyMsgId, item.messageThreadId, null)
                     }
@@ -798,10 +814,10 @@ object TelegramBotController {
                     return
                 }
                 "/help" -> {
-                    val reply = "Qanday ishlayman:\n" +
-                        "• Oddiy matn yozing — tezkor javob beraman.\n" +
-                        "• Ovozli xabar yoki audio yuboring — tinglab javob beraman.\n" +
-                        "• Rasm yuboring — matn, masala yoki rasmni tahlil qilaman.\n" +
+                    val reply = "Imkoniyatlarim:\n" +
+                        "• Matn, ovozli xabar, rasm va videolarni tushunaman.\n" +
+                        "• \"Ilon Mask rasmini yubor\" desangiz — internetdan rasm topib yuboraman.\n" +
+                        "• \"Kosmosa uchayotgan mashina rasmini generatsiya qil\" desangiz — AI rasm yaratib beraman.\n" +
                         "• Oldingi 20 ta xabarni eslab qolaman.\n" +
                         "• /reset — suhbat tarixini tozalaydi."
                     val sendRes = runCatching {
@@ -829,7 +845,7 @@ object TelegramBotController {
         }
 
         if (item.isUnsupportedMedia) {
-            val reply = "Hozircha matnli xabarlar, ovozli xabarlar va rasmlarni tushunaman. Iltimos, savolingizni matn, ovoz yoki rasm ko'rinishida yuboring."
+            val reply = "Hozircha matn, ovozli xabar, rasm va videolarni tushunaman. Iltimos, savolingizni shu ko'rinishlarda yuboring."
             runCatching {
                 api.sendMessage(token, item.chatId, reply, replyMsgId, item.messageThreadId, item.businessConnectionId)
             }
@@ -883,9 +899,19 @@ object TelegramBotController {
                 } else {
                     null
                 }
+                val rawVideoBytes = if (item.videoFileId != null) {
+                    if (item.videoFileSizeBytes > TelegramBotApiClient.MAX_TELEGRAM_VIDEO_BYTES.toLong()) {
+                        throw IllegalStateException("Video hajmi juda katta (maksimal 18 MB). Qisqaroq video yuboring.")
+                    }
+                    api.downloadTelegramFile(token, item.videoFileId, TelegramBotApiClient.MAX_TELEGRAM_VIDEO_BYTES)
+                } else {
+                    null
+                }
 
                 var effectiveUserText = item.text
                 var audioBytesForAi: ByteArray? = rawAudioBytes
+                var videoBytesForAi: ByteArray? = rawVideoBytes
+
                 if (rawAudioBytes != null && cfg.aiProvider != "gemini" && cfg.aiProvider != "gemini_api") {
                     if (cfg.aiProvider == "openrouter") {
                         throw IllegalStateException("OpenRouter ovozli xabarlarni qo'llab-quvvatlamaydi. Ovoz uchun Gemini yoki Groq ni tanlang.")
@@ -905,12 +931,172 @@ object TelegramBotController {
                     audioBytesForAi = null
                 }
 
+                if (rawVideoBytes != null && cfg.aiProvider != "gemini" && cfg.aiProvider != "gemini_api") {
+                    if (cfg.aiProvider == "openrouter") {
+                        throw IllegalStateException("Videoni to'liq ko'rish va tushunish uchun TG Bot sozlamalarida Gemini ni tanlang.")
+                    }
+                    val transcript = runCatching {
+                        openAiClient.transcribeAudio(
+                            apiKey = cfg.aiApiKey,
+                            baseUrl = cfg.aiBaseUrl,
+                            audioBytes = rawVideoBytes,
+                            mimeType = item.videoMimeType ?: "video/mp4",
+                        )
+                    }.getOrDefault("")
+                    if (transcript.isBlank()) {
+                        throw IllegalStateException("Ushbu provayder videoni ko'ra olmadi. To'liq video tahlili uchun Gemini ni tanlang.")
+                    }
+                    effectiveUserText = buildString {
+                        if (item.text.isNotBlank()) appendLine(item.text)
+                        append("[Videodagi nutq matni]: $transcript")
+                    }
+                    videoBytesForAi = null
+                }
+
+                // 1) Runtime AI Image Generation / Editing
+                if (audioBytesForAi == null && videoBytesForAi == null &&
+                    webSearchClient.isImageGenerationRequest(effectiveUserText, hasAttachedPhoto = imgBytes != null)
+                ) {
+                    val genPrompt = webSearchClient.extractImageGenerationPrompt(effectiveUserText)
+                    scope.launch {
+                        api.sendChatAction(token, item.chatId, "upload_photo", item.messageThreadId, item.businessConnectionId)
+                    }
+                    val (generatedBytes, mime) = when {
+                        cfg.aiProvider == "gemini_api" && isUsableAiKey(cfg.aiApiKey) ->
+                            openAiClient.generateImageGeminiNative(
+                                apiKey = cfg.aiApiKey,
+                                baseUrl = cfg.aiBaseUrl,
+                                prompt = genPrompt,
+                                inputImageBytes = imgBytes,
+                                inputImageMimeType = item.photoMimeType,
+                            )
+                        cfg.aiProvider == "openai" && isUsableAiKey(cfg.aiApiKey) ->
+                            openAiClient.generateImageOpenAi(
+                                apiKey = cfg.aiApiKey,
+                                baseUrl = cfg.aiBaseUrl,
+                                prompt = genPrompt,
+                            )
+                        else -> aiAgent.generateTelegramImage(genPrompt, inputImageBytes = imgBytes) to "image/jpeg"
+                    }
+                    val caption = "🎨 ${genPrompt.take(240)}"
+                    api.sendPhotoBytes(
+                        botToken = token,
+                        chatId = item.chatId,
+                        photoBytes = generatedBytes,
+                        mimeType = mime,
+                        caption = caption,
+                        replyToMessageId = replyMsgId,
+                        messageThreadId = item.messageThreadId,
+                        businessConnectionId = item.businessConnectionId,
+                    )
+                    val logReply = "[Yaratilgan rasm] $genPrompt"
+                    store.appendTurn(chatKey, displayUserText, logReply)
+                    recordInteraction(
+                        appCtx = appCtx,
+                        chatKey = chatKey,
+                        chatId = item.chatId,
+                        chatTitle = item.chatTitle,
+                        senderId = item.senderId,
+                        senderName = item.senderName,
+                        senderUsername = item.senderUsername,
+                        userMessage = displayUserText,
+                        aiReply = logReply,
+                        sourceTag = sourceTag,
+                        isGroupChat = item.isGroupChat,
+                        timeStr = timeStr,
+                        error = null,
+                        countAsReply = true,
+                    )
+                    val botLabel = cfg.botUsername.takeIf { it.isNotBlank() }?.let { "@$it" } ?: "Telegram Bot"
+                    _uiState.update { it.copy(statusText = "Faol ($botLabel) — Ilova ichida ishlamoqda", lastError = null) }
+                    return@withTimeout
+                }
+
+                // 2) Web Image Search (find & send real photo of person/object)
+                if (imgBytes == null && audioBytesForAi == null && videoBytesForAi == null &&
+                    webSearchClient.isImageSearchRequest(effectiveUserText, hasAttachedPhoto = false)
+                ) {
+                    val searchQuery = webSearchClient.extractImageSearchQuery(effectiveUserText)
+                    val includeSources = webSearchClient.userRequestedSources(effectiveUserText)
+                    scope.launch {
+                        api.sendChatAction(token, item.chatId, "upload_photo", item.messageThreadId, item.businessConnectionId)
+                    }
+                    val found = webSearchClient.searchAndDownloadBestImage(effectiveUserText)
+                    if (found != null) {
+                        val titlePart = found.candidate.title.takeIf { it.isNotBlank() } ?: searchQuery
+                        val caption = if (includeSources) {
+                            "🖼 ${titlePart.take(180)}\nManba: ${found.candidate.imageUrl.take(200)}"
+                        } else {
+                            "🖼 ${titlePart.take(220)}"
+                        }
+                        api.sendPhotoBytes(
+                            botToken = token,
+                            chatId = item.chatId,
+                            photoBytes = found.bytes,
+                            mimeType = found.mimeType,
+                            caption = caption,
+                            replyToMessageId = replyMsgId,
+                            messageThreadId = item.messageThreadId,
+                            businessConnectionId = item.businessConnectionId,
+                        )
+                        val logReply = "[Rasm yuborildi] $titlePart"
+                        store.appendTurn(chatKey, displayUserText, logReply)
+                        recordInteraction(
+                            appCtx = appCtx,
+                            chatKey = chatKey,
+                            chatId = item.chatId,
+                            chatTitle = item.chatTitle,
+                            senderId = item.senderId,
+                            senderName = item.senderName,
+                            senderUsername = item.senderUsername,
+                            userMessage = displayUserText,
+                            aiReply = logReply,
+                            sourceTag = sourceTag,
+                            isGroupChat = item.isGroupChat,
+                            timeStr = timeStr,
+                            error = null,
+                            countAsReply = true,
+                        )
+                    } else {
+                        val notFoundMsg = "😔 \"$searchQuery\" bo'yicha mos rasm topa olmadim. Aniqroq ism yoki nom yozib ko'ring."
+                        api.sendMessage(
+                            botToken = token,
+                            chatId = item.chatId,
+                            text = notFoundMsg,
+                            replyToMessageId = replyMsgId,
+                            messageThreadId = item.messageThreadId,
+                            businessConnectionId = item.businessConnectionId,
+                        )
+                        store.appendTurn(chatKey, displayUserText, notFoundMsg)
+                        recordInteraction(
+                            appCtx = appCtx,
+                            chatKey = chatKey,
+                            chatId = item.chatId,
+                            chatTitle = item.chatTitle,
+                            senderId = item.senderId,
+                            senderName = item.senderName,
+                            senderUsername = item.senderUsername,
+                            userMessage = displayUserText,
+                            aiReply = notFoundMsg,
+                            sourceTag = sourceTag,
+                            isGroupChat = item.isGroupChat,
+                            timeStr = timeStr,
+                            error = null,
+                            countAsReply = true,
+                        )
+                    }
+                    val botLabel = cfg.botUsername.takeIf { it.isNotBlank() }?.let { "@$it" } ?: "Telegram Bot"
+                    _uiState.update { it.copy(statusText = "Faol ($botLabel) — Ilova ichida ishlamoqda", lastError = null) }
+                    return@withTimeout
+                }
+
                 val replyFlow = buildReplyFlow(
                     cfg = cfg,
                     item = item,
                     snapshotHistory = snapshotHistory,
                     imgBytes = imgBytes,
                     audioBytes = audioBytesForAi,
+                    videoBytes = videoBytesForAi,
                     effectiveUserText = effectiveUserText,
                 )
 

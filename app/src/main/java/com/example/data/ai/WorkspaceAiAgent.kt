@@ -12,8 +12,10 @@ import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.Content
 import com.google.firebase.ai.type.GenerateContentResponse
+import com.google.firebase.ai.type.ImagePart
 import com.google.firebase.ai.type.QuotaExceededException
 import com.google.firebase.ai.type.RequestTimeoutException
+import com.google.firebase.ai.type.ResponseModality
 import com.google.firebase.ai.type.Schema
 import com.google.firebase.ai.type.ServerException
 import com.google.firebase.ai.type.ThinkingLevel
@@ -35,6 +37,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -73,8 +76,10 @@ class WorkspaceAiAgent {
         private const val PRIMARY_MODEL = "gemini-4-hydrogen"
         private const val FLASH_MODEL = "gemini-3.8-flash"
         private const val FALLBACK_MODEL = "gemini-3.5-flash-lite"
+        private const val IMAGE_GEN_MODEL = "gemini-nano-banana-2.1"
         private const val PRIMARY_TIMEOUT_MS = 18_000L
         private const val FALLBACK_TIMEOUT_MS = 22_000L
+        private const val IMAGE_GEN_TIMEOUT_MS = 60_000L
 
         private val TRANSIENT_HTTP_REGEX = Regex("\\b(?:429|503|504)\\b")
         private val NON_TRANSIENT_HTTP_REGEX = Regex("\\b(?:400|401|403)\\b")
@@ -1100,6 +1105,119 @@ class WorkspaceAiAgent {
         )
         if (finalReply.isBlank()) {
             send("Ovozli xabarni eshitdim, lekin javob tuza olmadim. Iltimos, qayta yuborib ko'ring.")
+        }
+    }
+
+    suspend fun generateTelegramImage(
+        prompt: String,
+        inputImageBytes: ByteArray? = null,
+    ): ByteArray {
+        val cleanPrompt = prompt.trim().ifBlank { "A vivid, detailed artistic illustration" }
+        val imageModel = Firebase.ai.generativeModel(
+            modelName = IMAGE_GEN_MODEL,
+            generationConfig = generationConfig {
+                responseModalities = listOf(ResponseModality.IMAGE)
+            },
+        )
+        var refreshedAppCheck = false
+        while (true) {
+            try {
+                val bitmap = withTimeout(IMAGE_GEN_TIMEOUT_MS) {
+                    val response = if (inputImageBytes != null && inputImageBytes.isNotEmpty()) {
+                        val sourceBitmap = decodeScaledBitmap(inputImageBytes, maxDim = 1536)
+                            ?: throw IllegalStateException("Kiruvchi rasmni o'qib bo'lmadi.")
+                        imageModel.generateContent(
+                            content {
+                                image(sourceBitmap)
+                                text(cleanPrompt)
+                            }
+                        )
+                    } else {
+                        imageModel.generateContent(cleanPrompt)
+                    }
+                    response.candidates.firstOrNull()
+                        ?.content?.parts?.filterIsInstance<ImagePart>()
+                        ?.firstOrNull()?.image
+                } ?: throw IllegalStateException("AI model rasm qaytarmadi. Promptni boshqacha yozib ko'ring.")
+
+                val out = ByteArrayOutputStream()
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
+                return out.toByteArray()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (isAppCheckFailure(e) && !refreshedAppCheck) {
+                    refreshedAppCheck = true
+                    if (forceRefreshAppCheckToken()) continue
+                }
+                throw wrapAiFailureIfNeeded(e)
+            }
+        }
+    }
+
+    fun streamTelegramVideoReply(
+        senderName: String,
+        chatTitle: String,
+        isGroupChat: Boolean,
+        videoBytes: ByteArray,
+        videoMimeType: String,
+        captionPrompt: String,
+        chatHistory: List<Pair<String, String>>,
+        botPersonaPrompt: String,
+        languageCode: String = "uz",
+    ): Flow<String> = channelFlow {
+        val includeSources = webSearchClient.userRequestedSources(captionPrompt)
+        val sysPrompt = buildString {
+            appendLine("You are a smart multimodal AI assistant analyzing videos and video messages sent in Telegram.")
+            appendLine("Today's date: ${currentIsoDate()}.")
+            if (isGroupChat) {
+                appendLine("Context: Telegram group '$chatTitle', user '$senderName'.")
+            } else {
+                appendLine("Context: 1-on-1 Telegram chat with '$senderName'.")
+            }
+            if (botPersonaPrompt.isNotBlank()) {
+                appendLine("\nPersona & instructions:\n${botPersonaPrompt.trim()}")
+            }
+            appendLine(
+                buildString {
+                    appendLine("\nRules:")
+                    appendLine("- Watch and listen to the entire video carefully: describe visual scenes, actions, objects, people, visible on-screen text, and spoken words/audio accurately.")
+                    appendLine("- If the user asked a specific question or request in the caption or spoken in the video, answer it directly.")
+                    appendLine("- Respond in the user's language (default ${languageDisplayName(languageCode)}) using clean Telegram plain text (`•` bullets, no `**` or `##`).")
+                    append("- Do NOT include website URLs or 'Manbalar:' links unless the user explicitly asks for sources.")
+                }
+            )
+        }
+
+        val videoPrimary = createTelegramModel(FLASH_MODEL, ThinkingLevel.LOW, sysPrompt)
+        val videoFallback = createTelegramModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL, sysPrompt)
+
+        val userTask = captionPrompt.trim().ifBlank {
+            "Foydalanuvchi ($senderName) video yubordi. Videodagi voqealar, ko'rinishlar, matnlar va gapirilgan so'zlarni tahlil qilib aniq tushuntirib ber."
+        }
+        val safeMime = videoMimeType.takeIf { it.startsWith("video/") } ?: "video/mp4"
+        val promptContent = content("user") {
+            inlineData(videoBytes, safeMime)
+            text(userTask)
+        }
+
+        val historyContents = chatHistory.takeLast(4).map { (role, text) ->
+            content(if (role == "model") "model" else "user") {
+                text(text.take(1500))
+            }
+        }
+
+        val finalReply = collectStreamWithFastFailover(
+            primary = videoPrimary,
+            fallback = videoFallback,
+            historyContents = historyContents,
+            promptContent = promptContent,
+            firstTokenTimeoutMs = 24_000L,
+            includeSources = includeSources,
+            onAccumulatedText = { partial -> send(partial) },
+        )
+        if (finalReply.isBlank()) {
+            send("Videoni ko'rdim, lekin tahlil matnini tuza olmadim. Qisqaroq video yuborib ko'ring.")
         }
     }
 
