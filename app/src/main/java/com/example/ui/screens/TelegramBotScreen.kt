@@ -112,13 +112,13 @@ fun TelegramBotScreen(
     var personaDraft by rememberSaveable(uiState.config.personaPrompt) {
         mutableStateOf(uiState.config.personaPrompt)
     }
-    var aiApiKeyDraft by rememberSaveable(uiState.config.aiApiKey) {
+    var aiApiKeyDraft by rememberSaveable(uiState.config.aiProvider, uiState.config.aiApiKey) {
         mutableStateOf(uiState.config.aiApiKey)
     }
-    var aiBaseUrlDraft by rememberSaveable(uiState.config.aiBaseUrl) {
+    var aiBaseUrlDraft by rememberSaveable(uiState.config.aiProvider, uiState.config.aiBaseUrl) {
         mutableStateOf(uiState.config.aiBaseUrl)
     }
-    var aiModelDraft by rememberSaveable(uiState.config.aiModel) {
+    var aiModelDraft by rememberSaveable(uiState.config.aiProvider, uiState.config.aiModel) {
         mutableStateOf(uiState.config.aiModel)
     }
     var cloudUrlDraft by rememberSaveable(uiState.config.cloudServerUrl) {
@@ -141,13 +141,14 @@ fun TelegramBotScreen(
     }
 
     fun requestStartBot() {
+        val usingExternalProvider = uiState.config.aiProvider != "gemini"
         TelegramBotController.updateSettings(
             context = context,
             botToken = tokenDraft,
             personaPrompt = personaDraft,
-            aiApiKey = aiApiKeyDraft,
-            aiBaseUrl = aiBaseUrlDraft,
-            aiModel = aiModelDraft,
+            aiApiKey = if (usingExternalProvider) aiApiKeyDraft else null,
+            aiBaseUrl = if (usingExternalProvider) aiBaseUrlDraft else null,
+            aiModel = if (usingExternalProvider) aiModelDraft else null,
             cloudServerUrl = cloudUrlDraft,
         )
         val result = TelegramBotController.startBot(context)
@@ -270,13 +271,14 @@ fun TelegramBotScreen(
                         TelegramBotController.updateSettings(context = context, replyMode = modeKey)
                     },
                     onSaveSettings = {
+                        val usingExternalProvider = uiState.config.aiProvider != "gemini"
                         TelegramBotController.updateSettings(
                             context = context,
                             botToken = tokenDraft,
                             personaPrompt = personaDraft,
-                            aiApiKey = aiApiKeyDraft,
-                            aiBaseUrl = aiBaseUrlDraft,
-                            aiModel = aiModelDraft,
+                            aiApiKey = if (usingExternalProvider) aiApiKeyDraft else null,
+                            aiBaseUrl = if (usingExternalProvider) aiBaseUrlDraft else null,
+                            aiModel = if (usingExternalProvider) aiModelDraft else null,
                             cloudServerUrl = cloudUrlDraft,
                         )
                         onShowMessage("Bot sozlamalari saqlandi.")
@@ -290,23 +292,16 @@ fun TelegramBotScreen(
                     aiModelDraft = aiModelDraft,
                     onAiModelChange = { aiModelDraft = it },
                     onSelectAiProvider = { provider ->
-                        val (defaultUrl, defaultModel) = when (provider) {
-                            "gemini_api" -> "https://generativelanguage.googleapis.com/v1beta" to "gemini-3.5-flash-lite"
-                            "openai" -> "https://api.openai.com/v1" to "gpt-4o-mini"
-                            "groq" -> "https://api.groq.com/openai/v1" to "llama-3.3-70b-versatile"
-                            "openrouter" -> "https://openrouter.ai/api/v1" to "openai/gpt-4o-mini"
-                            else -> aiBaseUrlDraft to aiModelDraft
-                        }
-                        if (provider != "gemini") {
-                            aiBaseUrlDraft = defaultUrl
-                            aiModelDraft = defaultModel
-                        }
-                        TelegramBotController.updateSettings(
+                        val nextCfg = TelegramBotController.switchAiProvider(
                             context = context,
-                            aiProvider = provider,
-                            aiBaseUrl = defaultUrl,
-                            aiModel = defaultModel,
+                            newProvider = provider,
+                            currentApiKey = aiApiKeyDraft,
+                            currentBaseUrl = aiBaseUrlDraft,
+                            currentModel = aiModelDraft,
                         )
+                        aiApiKeyDraft = nextCfg.aiApiKey
+                        aiBaseUrlDraft = nextCfg.aiBaseUrl
+                        aiModelDraft = nextCfg.aiModel
                     },
                     cloudUrlDraft = cloudUrlDraft,
                     onCloudUrlChange = {
@@ -334,11 +329,12 @@ fun TelegramBotScreen(
                         }
                     },
                     onCopyCloudEnv = {
+                        val usingExternalProvider = uiState.config.aiProvider != "gemini"
                         TelegramBotController.updateSettings(
                             context = context,
                             personaPrompt = personaDraft,
-                            aiBaseUrl = aiBaseUrlDraft,
-                            aiModel = aiModelDraft,
+                            aiBaseUrl = if (usingExternalProvider) aiBaseUrlDraft else null,
+                            aiModel = if (usingExternalProvider) aiModelDraft else null,
                             cloudServerUrl = cloudUrlDraft,
                         )
                         val envText = TelegramBotController.buildCloudEnvTemplate()

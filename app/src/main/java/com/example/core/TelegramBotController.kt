@@ -173,6 +173,67 @@ object TelegramBotController {
         else -> "gemini"
     }
 
+    internal fun defaultBaseUrlForProvider(provider: String): String = when (normalizeProvider(provider)) {
+        "gemini_api" -> "https://generativelanguage.googleapis.com/v1beta"
+        "groq" -> "https://api.groq.com/openai/v1"
+        "openrouter" -> "https://openrouter.ai/api/v1"
+        "openai" -> "https://api.openai.com/v1"
+        else -> "https://generativelanguage.googleapis.com/v1beta/openai/"
+    }
+
+    internal fun defaultModelForProvider(provider: String): String = when (normalizeProvider(provider)) {
+        "gemini_api" -> "gemini-3.5-flash-lite"
+        "groq" -> "llama-3.3-70b-versatile"
+        "openrouter" -> "openai/gpt-4o-mini"
+        "openai" -> "gpt-4o-mini"
+        else -> "gemini-3.5-flash-lite"
+    }
+
+    internal fun inferProviderForKey(rawKey: String?): String? {
+        val key = rawKey?.trim().orEmpty()
+        return when {
+            key.startsWith("AIza") -> "gemini_api"
+            key.startsWith("gsk_") -> "groq"
+            key.startsWith("sk-or-") -> "openrouter"
+            key.startsWith("sk-") -> "openai"
+            else -> null
+        }
+    }
+
+    private fun providerApiKeyPref(provider: String) = "${KEY_AI_API_KEY}_${normalizeProvider(provider)}"
+    private fun providerBaseUrlPref(provider: String) = "${KEY_AI_BASE_URL}_${normalizeProvider(provider)}"
+    private fun providerModelPref(provider: String) = "${KEY_AI_MODEL}_${normalizeProvider(provider)}"
+
+    internal fun isUrlCompatibleWithProvider(url: String, provider: String): Boolean {
+        val low = url.trim().lowercase(Locale.ROOT)
+        if (!low.startsWith("http")) return false
+        return when (normalizeProvider(provider)) {
+            "gemini_api", "gemini" -> "googleapis.com" in low
+            "groq" -> "groq.com" in low
+            "openrouter" -> "openrouter.ai" in low
+            "openai" -> "groq.com" !in low && "openrouter.ai" !in low && "googleapis.com" !in low
+            else -> true
+        }
+    }
+
+    internal fun isModelCompatibleWithProvider(model: String, provider: String): Boolean {
+        val low = model.trim().lowercase(Locale.ROOT)
+        if (low.isBlank()) return false
+        return when (normalizeProvider(provider)) {
+            "gemini_api", "gemini" -> low.startsWith("gemini")
+            "groq" -> !low.startsWith("gemini") && !low.startsWith("gpt-") && !low.contains("/")
+            "openrouter" -> true
+            "openai" -> !low.startsWith("gemini") && !low.contains("llama") && !low.contains("mixtral")
+            else -> true
+        }
+    }
+
+    internal fun isKeyCompatibleWithProvider(key: String, provider: String): Boolean {
+        val inferred = inferProviderForKey(key) ?: return true
+        val normProvider = normalizeProvider(provider)
+        return inferred == normProvider
+    }
+
     private fun normalizeReplyMode(raw: String?): String = when (raw) {
         "private_only", "group_only", "business_only", "all" -> raw
         else -> "all"
@@ -207,9 +268,54 @@ object TelegramBotController {
             prefs.edit().putString(KEY_TOKEN, secretToken).apply()
         }
 
-        val storedAiKey = prefs.getString(KEY_AI_API_KEY, "")?.trim().orEmpty()
+        val savedProvider = normalizeProvider(prefs.getString(KEY_AI_PROVIDER, "gemini"))
+        val legacyAiKey = prefs.getString(KEY_AI_API_KEY, "")?.trim().orEmpty()
+        val legacyBaseUrl = prefs.getString(KEY_AI_BASE_URL, "")?.trim().orEmpty()
+        val legacyModel = prefs.getString(KEY_AI_MODEL, "")?.trim().orEmpty()
+
+        // Migrate legacy single shared key/url/model cleanly into per-provider slots without leaking Groq keys into Gemini
+        val inferredLegacyOwner = inferProviderForKey(legacyAiKey)
+        if (legacyAiKey.isNotBlank() && isUsableAiKey(legacyAiKey)) {
+            val targetOwner = inferredLegacyOwner ?: savedProvider
+            if (prefs.getString(providerApiKeyPref(targetOwner), "").isNullOrBlank()) {
+                prefs.edit().putString(providerApiKeyPref(targetOwner), legacyAiKey).apply()
+            }
+            if (targetOwner == savedProvider) {
+                if (isUrlCompatibleWithProvider(legacyBaseUrl, targetOwner) &&
+                    prefs.getString(providerBaseUrlPref(targetOwner), "").isNullOrBlank()
+                ) {
+                    prefs.edit().putString(providerBaseUrlPref(targetOwner), legacyBaseUrl).apply()
+                }
+                if (isModelCompatibleWithProvider(legacyModel, targetOwner) &&
+                    prefs.getString(providerModelPref(targetOwner), "").isNullOrBlank()
+                ) {
+                    prefs.edit().putString(providerModelPref(targetOwner), legacyModel).apply()
+                }
+            }
+        }
+
         val secretAiKey = BuildConfig.AI_API_KEY.trim().takeIf { isUsableAiKey(it) }.orEmpty()
-        val effectiveAiKey = storedAiKey.ifBlank { secretAiKey }
+        val perProviderKey = prefs.getString(providerApiKeyPref(savedProvider), "")?.trim().orEmpty()
+        val candidateKey = when {
+            perProviderKey.isNotBlank() && isKeyCompatibleWithProvider(perProviderKey, savedProvider) -> perProviderKey
+            legacyAiKey.isNotBlank() && isKeyCompatibleWithProvider(legacyAiKey, savedProvider) && savedProvider != "gemini" -> legacyAiKey
+            secretAiKey.isNotBlank() && isKeyCompatibleWithProvider(secretAiKey, savedProvider) && savedProvider != "gemini" -> secretAiKey
+            else -> ""
+        }
+        val rawProviderUrl = prefs.getString(providerBaseUrlPref(savedProvider), "")?.trim().orEmpty()
+            .ifBlank { legacyBaseUrl }
+        val resolvedBaseUrl = if (isUrlCompatibleWithProvider(rawProviderUrl, savedProvider)) {
+            rawProviderUrl
+        } else {
+            defaultBaseUrlForProvider(savedProvider)
+        }
+        val rawProviderModel = prefs.getString(providerModelPref(savedProvider), "")?.trim().orEmpty()
+            .ifBlank { legacyModel }
+        val resolvedModel = if (isModelCompatibleWithProvider(rawProviderModel, savedProvider)) {
+            rawProviderModel
+        } else {
+            defaultModelForProvider(savedProvider)
+        }
 
         val loaded = TelegramBotConfig(
             botToken = effectiveToken,
@@ -220,12 +326,10 @@ object TelegramBotController {
             botUsername = prefs.getString(KEY_BOT_USERNAME, "") ?: "",
             canReadAllGroupMessages = prefs.getBoolean(KEY_CAN_READ_GROUPS, false),
             canConnectToBusiness = prefs.getBoolean(KEY_CAN_BUSINESS, false),
-            aiProvider = normalizeProvider(prefs.getString(KEY_AI_PROVIDER, "gemini")),
-            aiApiKey = effectiveAiKey,
-            aiBaseUrl = prefs.getString(KEY_AI_BASE_URL, "https://api.openai.com/v1")
-                ?.ifBlank { "https://api.openai.com/v1" } ?: "https://api.openai.com/v1",
-            aiModel = prefs.getString(KEY_AI_MODEL, "gpt-4o-mini")
-                ?.ifBlank { "gpt-4o-mini" } ?: "gpt-4o-mini",
+            aiProvider = savedProvider,
+            aiApiKey = candidateKey,
+            aiBaseUrl = resolvedBaseUrl,
+            aiModel = resolvedModel,
             cloudServerUrl = prefs.getString(KEY_CLOUD_SERVER_URL, "")?.trim().orEmpty(),
         )
         val restoredLogs = loadLogsFromPrefs(prefs)
@@ -242,6 +346,69 @@ object TelegramBotController {
             )
         }
         initialized = true
+    }
+
+    fun switchAiProvider(
+        context: Context,
+        newProvider: String,
+        currentApiKey: String,
+        currentBaseUrl: String,
+        currentModel: String,
+    ): TelegramBotConfig {
+        init(context)
+        val appCtx = context.applicationContext
+        val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val targetProvider = normalizeProvider(newProvider)
+        val previousConfig = _uiState.value.config
+        val prevProvider = normalizeProvider(previousConfig.aiProvider)
+
+        // Persist the outgoing provider's unsaved draft strictly in its own slot (never into the new provider)
+        if (prevProvider != "gemini" && prevProvider != targetProvider) {
+            val trimmedPrevKey = currentApiKey.trim()
+            val keyOwner = inferProviderForKey(trimmedPrevKey)
+            val editor = prefs.edit()
+            if (trimmedPrevKey.isBlank() || keyOwner == null || keyOwner == prevProvider) {
+                editor.putString(providerApiKeyPref(prevProvider), trimmedPrevKey)
+            } else if (keyOwner != targetProvider) {
+                editor.putString(providerApiKeyPref(keyOwner), trimmedPrevKey)
+            }
+            if (isUrlCompatibleWithProvider(currentBaseUrl, prevProvider)) {
+                editor.putString(providerBaseUrlPref(prevProvider), currentBaseUrl.trim())
+            }
+            if (isModelCompatibleWithProvider(currentModel, prevProvider)) {
+                editor.putString(providerModelPref(prevProvider), currentModel.trim())
+            }
+            editor.apply()
+        }
+
+        val loadedKey = if (targetProvider == "gemini") {
+            ""
+        } else {
+            val stored = prefs.getString(providerApiKeyPref(targetProvider), "")?.trim().orEmpty()
+            if (isKeyCompatibleWithProvider(stored, targetProvider)) stored else ""
+        }
+        val storedUrl = prefs.getString(providerBaseUrlPref(targetProvider), "")?.trim().orEmpty()
+        val loadedUrl = if (isUrlCompatibleWithProvider(storedUrl, targetProvider)) {
+            storedUrl
+        } else {
+            defaultBaseUrlForProvider(targetProvider)
+        }
+        val storedModel = prefs.getString(providerModelPref(targetProvider), "")?.trim().orEmpty()
+        val loadedModel = if (isModelCompatibleWithProvider(storedModel, targetProvider)) {
+            storedModel
+        } else {
+            defaultModelForProvider(targetProvider)
+        }
+
+        val nextCfg = previousConfig.copy(
+            aiProvider = targetProvider,
+            aiApiKey = loadedKey,
+            aiBaseUrl = loadedUrl,
+            aiModel = loadedModel,
+        )
+        _uiState.update { it.copy(config = nextCfg, lastError = null) }
+        saveConfigToPrefs(appCtx, nextCfg)
+        return nextCfg
     }
 
     fun updateSettings(
@@ -261,15 +428,19 @@ object TelegramBotController {
         var updatedCfg = _uiState.value.config
         _uiState.update { state ->
             val cur = state.config
+            val resolvedProvider = aiProvider?.let { normalizeProvider(it) } ?: cur.aiProvider
+            val trimmedKey = aiApiKey?.trim() ?: cur.aiApiKey
+            val trimmedUrl = aiBaseUrl?.trim() ?: cur.aiBaseUrl
+            val trimmedModel = aiModel?.trim() ?: cur.aiModel
             updatedCfg = cur.copy(
                 botToken = botToken?.trim() ?: cur.botToken,
                 personaPrompt = personaPrompt ?: cur.personaPrompt,
                 replyMode = replyMode?.let { normalizeReplyMode(it) } ?: cur.replyMode,
                 autoReplyEnabled = autoReplyEnabled ?: cur.autoReplyEnabled,
-                aiProvider = aiProvider?.let { normalizeProvider(it) } ?: cur.aiProvider,
-                aiApiKey = aiApiKey?.trim() ?: cur.aiApiKey,
-                aiBaseUrl = aiBaseUrl?.trim() ?: cur.aiBaseUrl,
-                aiModel = aiModel?.trim() ?: cur.aiModel,
+                aiProvider = resolvedProvider,
+                aiApiKey = trimmedKey,
+                aiBaseUrl = trimmedUrl,
+                aiModel = trimmedModel,
                 cloudServerUrl = cloudServerUrl?.trim() ?: cur.cloudServerUrl,
             )
             state.copy(config = updatedCfg, lastError = null)
@@ -278,7 +449,7 @@ object TelegramBotController {
     }
 
     private fun saveConfigToPrefs(context: Context, cfg: TelegramBotConfig) {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+        val editor = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
             .putString(KEY_TOKEN, cfg.botToken)
             .putString(KEY_PERSONA, cfg.personaPrompt)
             .putString(KEY_REPLY_MODE, cfg.replyMode)
@@ -292,7 +463,19 @@ object TelegramBotController {
             .putString(KEY_AI_BASE_URL, cfg.aiBaseUrl)
             .putString(KEY_AI_MODEL, cfg.aiModel)
             .putString(KEY_CLOUD_SERVER_URL, cfg.cloudServerUrl)
-            .apply()
+
+        if (cfg.aiProvider != "gemini") {
+            if (isKeyCompatibleWithProvider(cfg.aiApiKey, cfg.aiProvider)) {
+                editor.putString(providerApiKeyPref(cfg.aiProvider), cfg.aiApiKey)
+            }
+            if (isUrlCompatibleWithProvider(cfg.aiBaseUrl, cfg.aiProvider)) {
+                editor.putString(providerBaseUrlPref(cfg.aiProvider), cfg.aiBaseUrl)
+            }
+            if (isModelCompatibleWithProvider(cfg.aiModel, cfg.aiProvider)) {
+                editor.putString(providerModelPref(cfg.aiProvider), cfg.aiModel)
+            }
+        }
+        editor.apply()
     }
 
     fun buildCloudEnvTemplate(): String {
@@ -425,6 +608,12 @@ object TelegramBotController {
         }
         if (cfg.aiProvider != "gemini" && !isUsableAiKey(cfg.aiApiKey)) {
             val msg = "Tanlangan AI (${cfg.aiProvider.uppercase()}) uchun API kalit kiriting yoki 'Gemini + Qidiruv (Bepul)' ni tanlang."
+            _uiState.update { it.copy(lastError = msg) }
+            return Result.failure(IllegalArgumentException(msg))
+        }
+        if (cfg.aiProvider != "gemini" && !isKeyCompatibleWithProvider(cfg.aiApiKey, cfg.aiProvider)) {
+            val detected = inferProviderForKey(cfg.aiApiKey)?.uppercase() ?: "boshqa xizmat"
+            val msg = "Kiritilgan API kalit $detected ga tegishli. Tanlangan rejim (${cfg.aiProvider}) uchun mos API kalit kiriting."
             _uiState.update { it.copy(lastError = msg) }
             return Result.failure(IllegalArgumentException(msg))
         }

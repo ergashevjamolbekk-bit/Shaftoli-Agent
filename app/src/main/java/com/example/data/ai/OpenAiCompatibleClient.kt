@@ -257,11 +257,18 @@ class OpenAiCompatibleClient(
         require(cleanKey.isNotBlank() && !cleanKey.startsWith("REPLACE")) {
             "Gemini API kaliti kiritilmagan."
         }
-        val cleanBase = baseUrl.trim().trimEnd('/')
-            .ifBlank { "https://generativelanguage.googleapis.com/v1beta" }
-        val cleanModel = model.trim()
-            .removePrefix("models/")
-            .ifBlank { "gemini-3.5-flash-lite" }
+        val rawBase = baseUrl.trim().trimEnd('/')
+        val cleanBase = if ("googleapis.com" in rawBase.lowercase()) {
+            rawBase
+        } else {
+            "https://generativelanguage.googleapis.com/v1beta"
+        }
+        val rawModel = model.trim().removePrefix("models/")
+        val cleanModel = if (rawModel.lowercase().startsWith("gemini")) {
+            rawModel
+        } else {
+            "gemini-3.5-flash-lite"
+        }
         val includeSources = webSearchClient.userRequestedSources(userText)
 
         val contentsJson = JSONArray()
@@ -517,8 +524,12 @@ class OpenAiCompatibleClient(
         require(cleanKey.isNotBlank() && !cleanKey.startsWith("REPLACE")) {
             "Gemini API kaliti kiritilmagan."
         }
-        val cleanBase = baseUrl.trim().trimEnd('/')
-            .ifBlank { "https://generativelanguage.googleapis.com/v1beta" }
+        val rawBase = baseUrl.trim().trimEnd('/')
+        val cleanBase = if ("googleapis.com" in rawBase.lowercase()) {
+            rawBase
+        } else {
+            "https://generativelanguage.googleapis.com/v1beta"
+        }
 
         val parts = JSONArray().apply {
             if (inputImageBytes != null && inputImageBytes.isNotEmpty()) {
