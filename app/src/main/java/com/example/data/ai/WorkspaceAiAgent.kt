@@ -517,8 +517,8 @@ class WorkspaceAiAgent {
     ): Flow<String> = flow {
         val useGoogleSearch = toolContext.isNullOrBlank()
         val includeSources = webSearchClient.userRequestedSources(userPrompt)
-        val eduReport = if (useGoogleSearch && webSearchClient.isUzbekEducationQuery(userPrompt)) {
-            runCatching { webSearchClient.searchUzbekEducationDirect(userPrompt) }.getOrNull()
+        val directReport = if (useGoogleSearch && (webSearchClient.isUzbekEducationQuery(userPrompt) || webSearchClient.isCurrencyQuery(userPrompt))) {
+            runCatching { webSearchClient.searchLiveUtilityDirect(userPrompt) }.getOrNull()
         } else {
             null
         }
@@ -548,8 +548,8 @@ class WorkspaceAiAgent {
                 append("=== LIVE WORKSPACE & WEATHER DATA ===\n")
                 append(toolContext)
                 append("\n=== END DATA ===\n\n")
-            } else if (eduReport?.isNotEmpty == true) {
-                append(webSearchClient.formatPromptContext(eduReport))
+            } else if (directReport?.isNotEmpty == true) {
+                append(webSearchClient.formatPromptContext(directReport))
                 append("\n\n")
             }
             append("User request: ")
@@ -578,8 +578,8 @@ class WorkspaceAiAgent {
         if (footer.isNotBlank() && "http" !in accumulated.toString()) {
             accumulated.append(footer)
             emit(accumulated.toString())
-        } else if (includeSources && eduReport?.isNotEmpty == true && "http" !in accumulated.toString()) {
-            accumulated.append(webSearchClient.formatSourcesFooter(eduReport))
+        } else if (includeSources && directReport?.isNotEmpty == true && "http" !in accumulated.toString()) {
+            accumulated.append(webSearchClient.formatSourcesFooter(directReport))
             emit(accumulated.toString())
         }
     }
@@ -927,8 +927,8 @@ class WorkspaceAiAgent {
         }
 
         val isFactualQuery = webSearchClient.needsWebSearch(incomingText)
-        val eduReport = if (webSearchClient.isUzbekEducationQuery(incomingText)) {
-            runCatching { webSearchClient.searchUzbekEducationDirect(incomingText) }.getOrNull()
+        val eduReport = if (webSearchClient.isUzbekEducationQuery(incomingText) || webSearchClient.isCurrencyQuery(incomingText)) {
+            runCatching { webSearchClient.searchLiveUtilityDirect(incomingText) }.getOrNull()
         } else {
             null
         }

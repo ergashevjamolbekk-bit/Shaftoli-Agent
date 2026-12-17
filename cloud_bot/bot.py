@@ -289,15 +289,27 @@ SOURCE_REQUEST_CUES = (
 FACTUAL_CUE_WORDS = (
     "nechta", "qancha", "qaysi", "qachon", "qayerda", "kim",
     "ball", "ballar", "kirish", "kvota", "yo'nalish", "yonalish", "fakultet",
-    "universitet", "institut", "oliygoh", "ta'lim", "talim", "kontrakt",
-    "narx", "kurs", "dollar", "valyuta", "ob-havo", "harorat",
-    "yangilik", "qonun", "modda", "qaror", "farmon", "kodeks",
+    "universitet", "institut", "oliygoh", "ta'lim", "talim", "kontrakt", "stipendiya",
+    "narx", "kurs", "dollar", "evro", "rubl", "valyuta", "ob-havo", "harorat",
+    "yangilik", "xabar", "bugun", "kecha", "ertaga", "qonun", "modda", "qaror", "farmon", "kodeks",
     "statistika", "manzil", "telefon", "jadval", "reys", "poezd", "samolyot",
-    "chempion", "natija", "prezident", "vazirlik", "hokimiyat",
+    "chempion", "natija", "futbol", "o'yin", "prezident", "vazirlik", "hokim", "hokimiyat",
+    "aholi", "poytaxt", "reyting", "soliq", "pensiya", "maosh", "2025", "2026", "2027",
     "сколько", "какой", "какие", "когда", "где", "университет",
-    "проходной", "балл", "курс", "цена", "закон",
-    "how many", "which", "score", "admission", "university", "price", "news",
+    "проходной", "балл", "курс", "доллар", "цена", "закон", "новости",
+    "how many", "which", "score", "admission", "university", "price", "news", "rate",
 )
+CURRENCY_QUERY_CUES = (
+    "dollar", "evro", "euro", "rubl", "valyuta", "kurs", "kursi",
+    "usd", "eur", "rub", "funt", "gbp", "tenge", "kzt", "yuan", "cny",
+    "markaziy bank", "cbu", "доллар", "евро", "рубль", "валюта", "курс",
+    "exchange rate", "currency",
+)
+WATERMARK_STOCK_DOMAINS = {
+    "shutterstock.com", "istockphoto.com", "alamy.com", "dreamstime.com",
+    "123rf.com", "depositphotos.com", "gettyimages.com", "vecteezy.com",
+    "freepik.com", "stock.adobe.com", "pond5.com", "plus.unsplash.com",
+}
 JUNK_DOMAINS = {
     "youtube.com", "m.youtube.com", "youtu.be",
     "instagram.com", "www.instagram.com",
@@ -314,7 +326,7 @@ HIGH_AUTHORITY_DOMAINS = (
     "oliygoh.uz", "infoedu.uz", "abituriyent.info", "abt.uz", "mandat.uzbmb.uz",
     "testmakon.uz", "otm.uz", "akadem.uz", "ilmlar.uz",
     "univ-silkroad.uz", "tuit.uz", "nuu.uz", "tsul.uz", "tdiu.uz", "samdu.uz",
-    "kun.uz", "gazeta.uz", "uza.uz", "daryo.uz", "spot.uz", "xabar.uz",
+    "kun.uz", "gazeta.uz", "uza.uz", "daryo.uz", "spot.uz", "xabar.uz", "qalampir.uz",
 )
 UZ_EDU_QUERY_CUES = (
     "universitet", "institut", "oliygoh", "otm", "kirish ball", "o'tish ball", "otish ball",
@@ -343,6 +355,17 @@ def user_requested_sources(prompt: str) -> bool:
     return False
 
 
+def _is_currency_query(prompt: str) -> bool:
+    lower = _normalize_uzbek_query(prompt).lower()
+    for cue in CURRENCY_QUERY_CUES:
+        if len(cue) <= 3:
+            if re.search(rf"\b{re.escape(cue)}\b", lower):
+                return True
+        elif cue in lower:
+            return True
+    return False
+
+
 def needs_web_search(prompt: str) -> bool:
     clean = prompt.strip()
     if len(clean) < 8 or GREETING_ONLY_RE.match(clean):
@@ -350,7 +373,7 @@ def needs_web_search(prompt: str) -> bool:
     if BOT_SELF_QUERY_RE.search(clean):
         return False
     lower = clean.lower()
-    if any(cue in lower for cue in FACTUAL_CUE_WORDS):
+    if any(cue in lower for cue in FACTUAL_CUE_WORDS) or _is_currency_query(clean):
         return True
     if "?" in clean:
         return len(clean.split()) >= 4
@@ -643,10 +666,11 @@ async def _fetch_ddg_results(session: aiohttp.ClientSession, query: str, limit: 
 
 async def _fetch_wiki_results(
     session: aiohttp.ClientSession, lang: str, query: str, limit: int = 2
-) -> list[dict[str, str]]:
+) -> list[dict[str, Any]]:
     url = (
-        f"https://{lang}.wikipedia.org/w/api.php?action=query&list=search"
-        f"&srsearch={quote_plus(query)}&srlimit={limit}&utf8=1&format=json"
+        f"https://{lang}.wikipedia.org/w/api.php?action=query&generator=search"
+        f"&gsrsearch={quote_plus(query)}&gsrlimit={limit}&prop=extracts&exintro=1"
+        f"&explaintext=1&exchars=750&utf8=1&format=json"
     )
     try:
         async with session.get(url, headers={"User-Agent": "ShaftoliCloudBot/1.0"}) as resp:
@@ -655,62 +679,200 @@ async def _fetch_wiki_results(
             payload = await resp.json()
     except Exception:
         return []
-    items = payload.get("query", {}).get("search", []) or []
-    out: list[dict[str, str]] = []
-    for entry in items:
-        title = str(entry.get("title", "")).strip()
+    pages = (payload.get("query") or {}).get("pages") or {}
+    ordered: list[tuple[int, dict[str, Any]]] = []
+    for page in pages.values():
+        title = str(page.get("title", "")).strip()
         if not title:
             continue
-        snippet = _strip_html(str(entry.get("snippet", "")))
+        extract = re.sub(r"\s+", " ", str(page.get("extract", ""))).strip()
         slug = quote_plus(title.replace(" ", "_"))
+        order = int(page.get("index", 99))
+        ordered.append(
+            (
+                order,
+                {
+                    "title": f"{title} (Wikipedia)",
+                    "snippet": extract[:240],
+                    "url": f"https://{lang}.wikipedia.org/wiki/{slug}",
+                    "page_excerpt": extract,
+                    "authority_score": 15,
+                    "skip_page_fetch": len(extract) >= 180,
+                },
+            )
+        )
+    ordered.sort(key=lambda pair: pair[0])
+    return [item for _, item in ordered]
+
+
+def _parse_cbu_rates_json(json_body: str, query: str) -> list[dict[str, Any]]:
+    if not json_body:
+        return []
+    try:
+        arr = json.loads(json_body)
+    except Exception:
+        return []
+    if not isinstance(arr, list) or not arr:
+        return []
+    lower_q = query.lower()
+    major = ("USD", "EUR", "RUB", "GBP", "KZT", "CNY", "TRY")
+    date_str = str((arr[0] or {}).get("Date", "")).strip()
+    lines: list[str] = []
+    for obj in arr:
+        if not isinstance(obj, dict):
+            continue
+        ccy = str(obj.get("Ccy", "")).upper()
+        name_uz = str(obj.get("CcyNm_UZ") or obj.get("CcyNm_EN") or "")
+        nominal = str(obj.get("Nominal") or "1")
+        rate = str(obj.get("Rate") or "")
+        diff = str(obj.get("Diff") or "")
+        if not ccy or not rate:
+            continue
+        req_explicit = ccy.lower() in lower_q or (len(name_uz) >= 4 and name_uz.lower()[:5] in lower_q)
+        if ccy in major or req_explicit:
+            diff_lbl = diff if diff.startswith("-") else f"+{diff}"
+            lines.append(f"{nominal} {name_uz} ({ccy}) = {rate} so'm ({diff_lbl})")
+    if not lines:
+        return []
+    header = "O'zbekiston Markaziy banki (cbu.uz) rasmiy valyuta kurslari"
+    if date_str:
+        header = f"{header} (Sana: {date_str})"
+    excerpt = "\n".join([f"{header}:"] + [f"• {line}" for line in lines])
+    return [
+        {
+            "title": f"Markaziy bank rasmiy valyuta kurslari ({date_str})",
+            "snippet": " | ".join(lines[:3]),
+            "url": "https://cbu.uz/uz/",
+            "page_excerpt": excerpt,
+            "authority_score": 120,
+            "skip_page_fetch": True,
+        }
+    ]
+
+
+async def _fetch_cbu_exchange_rates(session: aiohttp.ClientSession, query: str) -> list[dict[str, Any]]:
+    try:
+        async with session.get("https://cbu.uz/uz/arkhiv-kursov-valyut/json/", headers=SEARCH_HEADERS) as resp:
+            if resp.status != 200:
+                return []
+            body = (await resp.content.read(120_000)).decode("utf-8", errors="ignore")
+            return _parse_cbu_rates_json(body, query)
+    except Exception:
+        return []
+
+
+def _parse_rss_news_items(xml: str, limit: int = 5, unwrap_bing_url: bool = False) -> list[dict[str, Any]]:
+    if not xml:
+        return []
+    out: list[dict[str, Any]] = []
+    for block in re.findall(r"<item>(.*?)</item>", xml, flags=re.IGNORECASE | re.DOTALL):
+        if len(out) >= limit:
+            break
+        t_m = re.search(r"<title>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</title>", block, flags=re.IGNORECASE | re.DOTALL)
+        l_m = re.search(r"<link>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</link>", block, flags=re.IGNORECASE | re.DOTALL)
+        d_m = re.search(r"<description>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</description>", block, flags=re.IGNORECASE | re.DOTALL)
+        p_m = re.search(r"<pubDate>(.*?)</pubDate>", block, flags=re.IGNORECASE | re.DOTALL)
+        title = _strip_html(t_m.group(1)) if t_m else ""
+        link = _strip_html(l_m.group(1)) if l_m else ""
+        if not title or not link.startswith("http"):
+            continue
+        if unwrap_bing_url:
+            qs = parse_qs(urlparse(link).query)
+            if "url" in qs and qs["url"]:
+                link = unquote(qs["url"][0])
+        desc = _strip_html(d_m.group(1)) if d_m else ""
+        pub_date = _strip_html(p_m.group(1)) if p_m else ""
+        parts = []
+        if pub_date:
+            parts.append(f"[{pub_date}]")
+        if desc and desc != title:
+            parts.append(desc)
+        snippet = " ".join(parts)[:380]
         out.append(
             {
-                "title": f"{title} (Wikipedia)",
+                "title": title,
                 "snippet": snippet,
-                "url": f"https://{lang}.wikipedia.org/wiki/{slug}",
+                "url": link,
+                "skip_page_fetch": "news.google.com" in link,
             }
         )
     return out
 
 
+async def _fetch_bing_news_rss(
+    session: aiohttp.ClientSession, query: str, limit: int = 5
+) -> list[dict[str, Any]]:
+    url = f"https://www.bing.com/news/search?q={quote_plus(query)}&format=rss"
+    try:
+        async with session.get(url, headers=SEARCH_HEADERS) as resp:
+            if resp.status != 200:
+                return []
+            xml = (await resp.content.read(180_000)).decode("utf-8", errors="ignore")
+            return _parse_rss_news_items(xml, limit=limit, unwrap_bing_url=True)
+    except Exception:
+        return []
+
+
+async def _fetch_google_news_rss(
+    session: aiohttp.ClientSession, query: str, limit: int = 4
+) -> list[dict[str, Any]]:
+    url = f"https://news.google.com/rss/search?q={quote_plus(query)}&hl=uz&gl=UZ&ceid=UZ:uz"
+    try:
+        async with session.get(url, headers=SEARCH_HEADERS) as resp:
+            if resp.status != 200:
+                return []
+            xml = (await resp.content.read(180_000)).decode("utf-8", errors="ignore")
+            return _parse_rss_news_items(xml, limit=limit, unwrap_bing_url=False)
+    except Exception:
+        return []
+
+
 async def fetch_live_web_results(
-    query: str, max_results: int = 5, allow_social_links: bool = False
+    query: str, max_results: int = 6, allow_social_links: bool = False
 ) -> list[dict[str, Any]]:
     clean = _normalize_uzbek_query(query)[:260]
     if not clean:
         return []
     keyword_q = _build_search_query(clean)
     edu_mode = _is_uz_edu_query(clean)
-    timeout = aiohttp.ClientTimeout(total=4.8)
+    curr_mode = _is_currency_query(clean)
+    timeout = aiohttp.ClientTimeout(total=5.0)
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        ddg, edu_items, uz_wiki, ru_wiki = await asyncio.gather(
-            asyncio.wait_for(_fetch_ddg_results(session, keyword_q, 8), timeout=2.4),
+        cbu_items, edu_items, ddg, b_news, g_news, uz_wiki, ru_wiki, en_wiki = await asyncio.gather(
+            asyncio.wait_for(_fetch_cbu_exchange_rates(session, clean), timeout=2.0)
+            if curr_mode
+            else asyncio.sleep(0, result=[]),
             asyncio.wait_for(_fetch_uz_edu_candidates(session, clean), timeout=2.4)
             if edu_mode
             else asyncio.sleep(0, result=[]),
-            asyncio.wait_for(_fetch_wiki_results(session, "uz", keyword_q, 2), timeout=1.5),
-            asyncio.wait_for(_fetch_wiki_results(session, "ru", keyword_q, 2), timeout=1.5),
+            asyncio.wait_for(_fetch_ddg_results(session, keyword_q, 8), timeout=2.2),
+            asyncio.wait_for(_fetch_bing_news_rss(session, keyword_q, 5), timeout=2.2),
+            asyncio.wait_for(_fetch_google_news_rss(session, keyword_q, 4), timeout=2.2),
+            asyncio.wait_for(_fetch_wiki_results(session, "uz", keyword_q, 2), timeout=1.6),
+            asyncio.wait_for(_fetch_wiki_results(session, "ru", keyword_q, 2), timeout=1.6),
+            asyncio.wait_for(_fetch_wiki_results(session, "en", keyword_q, 2), timeout=1.6),
             return_exceptions=True,
         )
         raw_merged: list[dict[str, Any]] = []
-        for batch in (edu_items, ddg, uz_wiki, ru_wiki):
+        for batch in (cbu_items, edu_items, ddg, b_news, g_news, uz_wiki, ru_wiki, en_wiki):
             if isinstance(batch, list):
                 raw_merged.extend(batch)
 
         tokens = _extract_query_tokens(clean)
         ranked = _deduplicate_and_rank(raw_merged, tokens, allow_social_links)[:max_results]
-        if ranked:
+        to_enrich = [item for item in ranked if not item.get("skip_page_fetch") and not item.get("page_excerpt")][:3]
+        if to_enrich:
             try:
                 excerpts = await asyncio.wait_for(
                     asyncio.gather(
-                        *(_fetch_clean_page_excerpt(session, item["url"]) for item in ranked[:2]),
+                        *(_fetch_clean_page_excerpt(session, item["url"]) for item in to_enrich),
                         return_exceptions=True,
                     ),
-                    timeout=2.4,
+                    timeout=2.6,
                 )
                 for idx, excerpt in enumerate(excerpts):
                     if isinstance(excerpt, str) and excerpt:
-                        ranked[idx]["page_excerpt"] = excerpt
+                        to_enrich[idx]["page_excerpt"] = excerpt
             except asyncio.TimeoutError:
                 pass
         return ranked
@@ -740,6 +902,10 @@ IMAGE_SEARCH_ACTION_RE = re.compile(
 )
 IMAGE_DIRECT_POSSESSIVE_RE = re.compile(
     r"\b(rasmi|rasmini|rasmlari|rasmlarini|surati|suratini|fotosi|fotosini|ko'rinishi|korinishi)\b",
+    re.IGNORECASE,
+)
+IMAGE_ANALYSIS_EXCL_RE = re.compile(
+    r"(rasmda|rasmdagi|rasmga|suratda|fotoda|tahlil|tushuntir|o'qi|oqi|nima bor|nima deyilgan|qaysi|kim bu rasm|what is in)",
     re.IGNORECASE,
 )
 
@@ -774,12 +940,21 @@ def is_image_search_request(raw_prompt: str, has_attached_photo: bool = False) -
         return False
     if IMAGE_SEARCH_CMD_RE.search(norm):
         return True
+    if IMAGE_ANALYSIS_EXCL_RE.search(norm):
+        return False
     if not IMAGE_WORD_RE.search(norm):
         return False
     if IMAGE_SEARCH_ACTION_RE.search(norm):
         return True
+    words = norm.split()
     if IMAGE_DIRECT_POSSESSIVE_RE.search(norm):
-        return 2 <= len(norm.split()) <= 8
+        return 2 <= len(words) <= 8
+    if 2 <= len(words) <= 6 and "?" not in norm and re.search(
+        r"\b(rasm|rasmi|rasmlar|surat|surati|foto|fotosi|photo|picture|image|pic)\b",
+        norm,
+        flags=re.IGNORECASE,
+    ):
+        return True
     return False
 
 
@@ -787,9 +962,10 @@ def extract_image_search_query(raw_prompt: str) -> str:
     cleaned = IMAGE_SEARCH_CMD_RE.sub("", _normalize_uzbek_query(raw_prompt))
     cleaned = re.sub(r'[?!"\'«»]', " ", cleaned)
     cleaned = re.sub(
-        r"\b(menga|manga|iltimos|bitta|bitda|bror|biror|bir|haqiqiy|asl|aniq|odam|odamning|narsa|narsaning|"
-        r"rasmini|rasmlar|rasmlarini|rasmi|rasm|suratini|surati|surat|fotosini|fotosi|foto|ko'rinishi|korinishi|"
-        r"yubor|yuboring|tashla|tashlang|topib|top|ber|bering|ko'rsat|korsat|ko'rsating|qidir|chiqar|"
+        r"\b(menga|manga|iltimos|bitta|bitda|bror|biror|bir|haqiqiy|asl|aniq|yangi|eng|chiroyli|qani|"
+        r"haqida|haqidagi|odam|odamning|narsa|narsaning|"
+        r"rasmini|rasmlar|rasmlarini|rasmlari|rasmi|rasm|suratini|surati|surat|fotosini|fotosi|foto|ko'rinishi|korinishi|"
+        r"yuborib|yuboring|yubor|tashlab|tashlang|tashla|topib|toping|top|bering|ber|ko'rsatib|ko'rsating|ko'rsat|korsat|qidirib|qidir|chiqarib|chiqar|"
         r"send|find|show|give|get|photo|picture|image|pic|of|me|a|an|the|"
         r"найди|покажи|пришли|отправь|скинь|фото|картинку|картинка|изображение)\b",
         " ",
@@ -800,8 +976,42 @@ def extract_image_search_query(raw_prompt: str) -> str:
     return (cleaned or _normalize_uzbek_query(raw_prompt)[:90])[:100]
 
 
+def _is_skipped_image_url(url: str) -> bool:
+    low = url.lower()
+    return low.endswith((".svg", ".gif", ".ico")) or ".svg?" in low
+
+
+def _is_watermark_domain(domain: str) -> bool:
+    low = domain.lower()
+    return any(low == d or low.endswith(f".{d}") for d in WATERMARK_STOCK_DOMAINS)
+
+
+def _compute_image_relevance_score(
+    title: str, image_url: str, page_url: str, domain: str, query_tokens: list[str], base_score: int
+) -> int:
+    score = base_score
+    low_domain = domain.lower()
+    if "wikimedia.org" in low_domain or "wikipedia.org" in low_domain:
+        score += 12
+    if low_domain.endswith((".uz", ".gov", ".edu")):
+        score += 6
+    if query_tokens:
+        haystack = f"{title} {image_url} {page_url} {low_domain}".lower()
+        hits = 0
+        for tok in query_tokens:
+            root = tok.replace("'", "")[:6]
+            if len(root) >= 3 and (tok in haystack or root in haystack):
+                hits += 1
+                score += 18
+        if hits == len(query_tokens):
+            score += 24
+        elif hits == 0:
+            score -= 22
+    return score
+
+
 async def _fetch_bing_images(session: aiohttp.ClientSession, query: str) -> list[dict[str, Any]]:
-    url = f"https://www.bing.com/images/search?q={quote_plus(query)}&adlt=moderate"
+    url = f"https://www.bing.com/images/async?q={quote_plus(query)}&first=1&count=12&adlt=moderate"
     try:
         async with session.get(url, headers=SEARCH_HEADERS) as resp:
             if resp.status != 200:
@@ -809,19 +1019,39 @@ async def _fetch_bing_images(session: aiohttp.ClientSession, query: str) -> list
             html = (await resp.content.read(240_000)).decode("utf-8", errors="ignore")
     except Exception:
         return []
-    murls = re.findall(r"murl&quot;:&quot;(https?://[^&]+)&quot;", html)
-    titles = re.findall(r"t&quot;:&quot;([^&]{2,120})&quot;", html)
+
+    query_tokens = _extract_query_tokens(query)
     out: list[dict[str, Any]] = []
-    for idx, img_url in enumerate(murls):
-        if len(out) >= 10:
+    seen: set[str] = set()
+    for raw_json in re.findall(r'\bm="([^"]*murl[^"]*)"', html, flags=re.IGNORECASE):
+        if len(out) >= 12:
             break
-        low = img_url.lower()
-        if low.endswith(".svg") or ".svg?" in low or low.endswith(".gif"):
+        try:
+            obj = json.loads(html_lib.unescape(raw_json))
+        except Exception:
             continue
+        img_url = str(obj.get("murl", "")).strip()
+        if not img_url.startswith("http") or img_url in seen or _is_skipped_image_url(img_url):
+            continue
+        seen.add(img_url)
         domain = _extract_domain(img_url)
-        bonus = 10 if ("wikimedia.org" in domain or "wikipedia.org" in domain) else 0
-        title = _strip_html(titles[idx]) if idx < len(titles) else ""
-        out.append({"url": img_url, "title": title, "domain": domain, "score": 70 - idx + bonus})
+        if _is_watermark_domain(domain):
+            continue
+        thumb_url = str(obj.get("turl", "")).strip()
+        title = _strip_html(str(obj.get("t", "")))
+        page_url = str(obj.get("purl", "")).strip()
+        score = _compute_image_relevance_score(
+            title, img_url, page_url, domain, query_tokens, base_score=78 - len(out) * 2
+        )
+        out.append(
+            {
+                "url": img_url,
+                "fallback_url": thumb_url if thumb_url.startswith("http") else "",
+                "title": title,
+                "domain": domain,
+                "score": score,
+            }
+        )
     return out
 
 
@@ -840,17 +1070,23 @@ async def _fetch_wiki_page_images(
     except Exception:
         return []
     pages = (data.get("query") or {}).get("pages") or {}
+    query_tokens = _extract_query_tokens(query)
     out: list[dict[str, Any]] = []
     for page in pages.values():
         thumb = str((page.get("thumbnail") or {}).get("source", "")).strip()
-        if not thumb.startswith("http") or ".svg" in thumb.lower():
+        if not thumb.startswith("http") or _is_skipped_image_url(thumb):
             continue
+        title = str(page.get("title", "")).strip()
+        score = _compute_image_relevance_score(
+            title, thumb, "", f"{lang}.wikipedia.org", query_tokens, base_score=72 - int(page.get("index", 5)) * 4
+        )
         out.append(
             {
                 "url": thumb,
-                "title": str(page.get("title", "")).strip(),
+                "fallback_url": "",
+                "title": title,
                 "domain": f"{lang}.wikipedia.org",
-                "score": 68 - int(page.get("index", 5)) * 3,
+                "score": score,
             }
         )
     return out
@@ -869,6 +1105,7 @@ async def _fetch_commons_images(session: aiohttp.ClientSession, query: str) -> l
     except Exception:
         return []
     pages = (data.get("query") or {}).get("pages") or {}
+    query_tokens = _extract_query_tokens(query)
     out: list[dict[str, Any]] = []
     for page in pages.values():
         info = ((page.get("imageinfo") or [{}])[0]) or {}
@@ -878,32 +1115,57 @@ async def _fetch_commons_images(session: aiohttp.ClientSession, query: str) -> l
         img_url = str(info.get("thumburl") or info.get("url") or "").strip()
         if not img_url.startswith("http"):
             continue
+        title = str(page.get("title", "")).replace("File:", "").rsplit(".", 1)[0]
+        score = _compute_image_relevance_score(
+            title, img_url, "", "commons.wikimedia.org", query_tokens, base_score=58
+        )
         out.append(
             {
                 "url": img_url,
-                "title": str(page.get("title", "")).replace("File:", "").rsplit(".", 1)[0],
+                "fallback_url": "",
+                "title": title,
                 "domain": "commons.wikimedia.org",
-                "score": 58,
+                "score": score,
             }
         )
     return out
+
+
+async def _download_single_image(session: aiohttp.ClientSession, url: str) -> bytes | None:
+    try:
+        async with session.get(
+            url,
+            headers=SEARCH_HEADERS,
+            allow_redirects=True,
+            timeout=aiohttp.ClientTimeout(total=2.4),
+        ) as resp:
+            if resp.status != 200:
+                return None
+            ctype = resp.headers.get("Content-Type", "").split(";")[0].strip().lower()
+            if ctype and (not ctype.startswith("image/") or "svg" in ctype or "gif" in ctype):
+                return None
+            raw_bytes = await resp.content.read(8 * 1024 * 1024)
+            return raw_bytes if len(raw_bytes) >= 4096 else None
+    except Exception:
+        return None
 
 
 async def search_and_download_best_image(raw_prompt: str) -> tuple[bytes, dict[str, Any]] | None:
     query = extract_image_search_query(raw_prompt)
     if not query:
         return None
-    timeout = aiohttp.ClientTimeout(total=8.0)
+    timeout = aiohttp.ClientTimeout(total=6.5)
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        b_res, wu_res, we_res, cm_res = await asyncio.gather(
-            asyncio.wait_for(_fetch_bing_images(session, query), timeout=3.5),
-            asyncio.wait_for(_fetch_wiki_page_images(session, "uz", query), timeout=2.5),
-            asyncio.wait_for(_fetch_wiki_page_images(session, "en", query), timeout=2.5),
-            asyncio.wait_for(_fetch_commons_images(session, query), timeout=2.5),
+        b_res, wu_res, wr_res, we_res, cm_res = await asyncio.gather(
+            asyncio.wait_for(_fetch_bing_images(session, query), timeout=2.4),
+            asyncio.wait_for(_fetch_wiki_page_images(session, "uz", query), timeout=1.7),
+            asyncio.wait_for(_fetch_wiki_page_images(session, "ru", query), timeout=1.7),
+            asyncio.wait_for(_fetch_wiki_page_images(session, "en", query), timeout=1.7),
+            asyncio.wait_for(_fetch_commons_images(session, query), timeout=1.7),
             return_exceptions=True,
         )
         merged: list[dict[str, Any]] = []
-        for batch in (b_res, wu_res, we_res, cm_res):
+        for batch in (b_res, wu_res, wr_res, we_res, cm_res):
             if isinstance(batch, list):
                 merged.extend(batch)
         seen: set[str] = set()
@@ -913,19 +1175,22 @@ async def search_and_download_best_image(raw_prompt: str) -> tuple[bytes, dict[s
             if u.startswith("http") and u not in seen:
                 seen.add(u)
                 candidates.append(item)
-        for cand in candidates[:6]:
-            try:
-                async with session.get(cand["url"], headers=SEARCH_HEADERS, allow_redirects=True) as resp:
-                    if resp.status != 200:
-                        continue
-                    ctype = resp.headers.get("Content-Type", "").split(";")[0].strip().lower()
-                    if ctype and (not ctype.startswith("image/") or "svg" in ctype or "gif" in ctype):
-                        continue
-                    raw_bytes = await resp.content.read(8 * 1024 * 1024)
-                    if len(raw_bytes) >= 4096:
-                        return raw_bytes, cand
-            except Exception:
-                continue
+        candidates = candidates[:8]
+        if not candidates:
+            return None
+
+        async def fetch_cand(cand: dict[str, Any]) -> tuple[bytes, dict[str, Any]] | None:
+            raw = await _download_single_image(session, cand["url"])
+            if raw is None and cand.get("fallback_url"):
+                raw = await _download_single_image(session, cand["fallback_url"])
+            return (raw, cand) if raw is not None else None
+
+        for idx in range(0, min(len(candidates), 6), 3):
+            batch = candidates[idx:idx + 3]
+            results = await asyncio.gather(*(fetch_cand(c) for c in batch), return_exceptions=True)
+            for item in results:
+                if isinstance(item, tuple):
+                    return item
     return None
 
 
@@ -1096,7 +1361,7 @@ async def stream_gemini_native_answer(
     )
 
     edu_results: list[dict[str, Any]] = []
-    if not media_b64 and ENABLE_WEB_SEARCH and _is_uz_edu_query(user_text):
+    if not media_b64 and ENABLE_WEB_SEARCH and (_is_uz_edu_query(user_text) or _is_currency_query(user_text)):
         try:
             edu_results = await fetch_live_web_results(
                 user_text, max_results=3, allow_social_links=include_sources

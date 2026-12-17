@@ -25,6 +25,7 @@ data class WebSearchItem(
     val source: String,
     val pageExcerpt: String = "",
     val authorityScore: Int = 0,
+    val skipPageFetch: Boolean = false,
 )
 
 data class WebSearchReport(
@@ -40,6 +41,7 @@ data class WebImageCandidate(
     val title: String,
     val sourceDomain: String,
     val pageUrl: String = "",
+    val fallbackUrl: String = "",
     val score: Int = 0,
 )
 
@@ -52,24 +54,34 @@ data class DownloadedWebImage(
 /**
  * Official-first live web search grounding helper:
  * 1) Filters out casual/self-referential prompts so ordinary chat doesn't trigger noisy searches.
- * 2) Prioritizes official sources (.gov.uz, .edu.uz, lex.uz, uzbmb.uz, .uz university/news sites, Wikipedia)
- *    and discards social/shopping spam (YouTube, Instagram, TikTok, eBay, etc.).
+ * 2) Prioritizes official sources (.gov.uz, .edu.uz, cbu.uz, lex.uz, uzbmb.uz, kun.uz, Wikipedia)
+ *    plus zero-CAPTCHA live endpoints (CBU rates JSON, Bing/Google News RSS, infoedu.uz, oliygoh.uz)
+ *    and discards social/shopping/watermark spam.
  * 3) Reads actual clean text excerpts from top official pages for comprehensive, accurate answers.
  * 4) Surfaces source links ONLY when the user explicitly requests sources/links.
  */
 class WebSearchGroundingClient(
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(3_000, TimeUnit.MILLISECONDS)
-        .readTimeout(4_000, TimeUnit.MILLISECONDS)
-        .callTimeout(5_000, TimeUnit.MILLISECONDS)
+        .connectTimeout(2_500, TimeUnit.MILLISECONDS)
+        .readTimeout(3_500, TimeUnit.MILLISECONDS)
+        .callTimeout(4_500, TimeUnit.MILLISECONDS)
         .followRedirects(true)
         .build(),
 ) {
+    private val fastImageClient: OkHttpClient by lazy {
+        httpClient.newBuilder()
+            .connectTimeout(1_800, TimeUnit.MILLISECONDS)
+            .readTimeout(2_000, TimeUnit.MILLISECONDS)
+            .callTimeout(2_600, TimeUnit.MILLISECONDS)
+            .followRedirects(true)
+            .build()
+    }
+
     companion object {
         private const val TAG = "WebSearchGrounding"
-        private const val SEARCH_TIMEOUT_MS = 4_800L
+        private const val SEARCH_TIMEOUT_MS = 5_000L
         private const val EDU_PORTAL_TIMEOUT_MS = 2_600L
-        private const val PAGE_FETCH_TIMEOUT_MS = 2_400L
+        private const val PAGE_FETCH_TIMEOUT_MS = 2_600L
         private const val MAX_PAGE_BYTES = 360_000
         private const val MAX_EXCERPT_CHARS = 5_000
         private const val USER_AGENT =
@@ -126,6 +138,24 @@ class WebSearchGroundingClient(
             RegexOption.IGNORE_CASE,
         )
 
+        private val CURRENCY_QUERY_CUES = listOf(
+            "dollar", "evro", "euro", "rubl", "valyuta", "kurs", "kursi",
+            "usd", "eur", "rub", "funt", "gbp", "tenge", "kzt", "yuan", "cny",
+            "markaziy bank", "cbu", "доллар", "евро", "рубль", "валюта", "курс",
+            "exchange rate", "currency",
+        )
+
+        private val IMAGE_ANALYSIS_EXCLUSION_REGEX = Regex(
+            "(rasmda|rasmdagi|rasmga|suratda|fotoda|tahlil|tushuntir|o'qi|oqi|nima bor|nima deyilgan|qaysi|kim bu rasm|what is in)",
+            RegexOption.IGNORE_CASE,
+        )
+
+        private val WATERMARK_STOCK_DOMAINS = setOf(
+            "shutterstock.com", "istockphoto.com", "alamy.com", "dreamstime.com",
+            "123rf.com", "depositphotos.com", "gettyimages.com", "vecteezy.com",
+            "freepik.com", "stock.adobe.com", "pond5.com", "plus.unsplash.com",
+        )
+
         private val SOURCE_REQUEST_CUES = listOf(
             "manba", "manbalar", "manbasi", "manbasini", "havola", "link", "ssilka", "url",
             "sayt", "sayti", "saytini", "rasmiy sayt", "qayerdan olding", "qayerdan",
@@ -135,14 +165,15 @@ class WebSearchGroundingClient(
         private val FACTUAL_CUE_WORDS = listOf(
             "nechta", "qancha", "qaysi", "qachon", "qayerda", "kim",
             "ball", "ballar", "kirish", "kvota", "yo'nalish", "yonalish", "fakultet",
-            "universitet", "institut", "oliygoh", "ta'lim", "talim", "kontrakt",
-            "narx", "kurs", "dollar", "valyuta", "ob-havo", "harorat",
-            "yangilik", "qonun", "modda", "qaror", "farmon", "kodeks",
+            "universitet", "institut", "oliygoh", "ta'lim", "talim", "kontrakt", "stipendiya",
+            "narx", "kurs", "dollar", "evro", "rubl", "valyuta", "ob-havo", "harorat",
+            "yangilik", "xabar", "bugun", "kecha", "ertaga", "qonun", "modda", "qaror", "farmon", "kodeks",
             "statistika", "manzil", "telefon", "jadval", "reys", "poezd", "samolyot",
-            "chempion", "natija", "prezident", "vazirlik", "hokimiyat",
+            "chempion", "natija", "futbol", "o'yin", "prezident", "vazirlik", "hokim", "hokimiyat",
+            "aholi", "poytaxt", "reyting", "soliq", "pensiya", "maosh", "2025", "2026", "2027",
             "сколько", "какой", "какие", "когда", "где", "университет",
-            "проходной", "балл", "курс", "цена", "закон",
-            "how many", "which", "score", "admission", "university", "price", "news",
+            "проходной", "балл", "курс", "доллар", "цена", "закон", "новости",
+            "how many", "which", "score", "admission", "university", "price", "news", "rate",
         )
 
         private val JUNK_DOMAINS = setOf(
@@ -162,7 +193,7 @@ class WebSearchGroundingClient(
             "oliygoh.uz", "infoedu.uz", "abituriyent.info", "abt.uz", "mandat.uzbmb.uz",
             "testmakon.uz", "otm.uz", "akadem.uz", "ilmlar.uz",
             "univ-silkroad.uz", "tuit.uz", "nuu.uz", "tsul.uz", "tdiu.uz", "samdu.uz",
-            "kun.uz", "gazeta.uz", "uza.uz", "daryo.uz", "spot.uz", "xabar.uz",
+            "kun.uz", "gazeta.uz", "uza.uz", "daryo.uz", "spot.uz", "xabar.uz", "qalampir.uz",
         )
     }
 
@@ -180,6 +211,17 @@ class WebSearchGroundingClient(
     fun isUzbekEducationQuery(rawPrompt: String): Boolean {
         val lower = normalizeUzbekQuery(rawPrompt).lowercase(Locale.ROOT)
         return UZ_EDU_QUERY_CUES.any { it in lower }
+    }
+
+    fun isCurrencyQuery(rawPrompt: String): Boolean {
+        val lower = normalizeUzbekQuery(rawPrompt).lowercase(Locale.ROOT)
+        return CURRENCY_QUERY_CUES.any { cue ->
+            if (cue.length <= 3) {
+                Regex("\\b${Regex.escape(cue)}\\b").containsMatchIn(lower)
+            } else {
+                cue in lower
+            }
+        }
     }
 
     fun isImageGenerationRequest(rawPrompt: String, hasAttachedPhoto: Boolean = false): Boolean {
@@ -211,19 +253,32 @@ class WebSearchGroundingClient(
         if (normalized.isBlank()) return false
         if (isImageGenerationRequest(normalized, hasAttachedPhoto = false)) return false
         if (IMAGE_SEARCH_COMMAND_PREFIX.containsMatchIn(normalized)) return true
+        if (IMAGE_ANALYSIS_EXCLUSION_REGEX.containsMatchIn(normalized)) return false
         val hasImageWord = IMAGE_WORD_REGEX.containsMatchIn(normalized)
         if (!hasImageWord) return false
         if (IMAGE_SEARCH_ACTION_REGEX.containsMatchIn(normalized)) return true
+        val words = normalized.split(Regex("\\s+")).filter { it.isNotBlank() }
         if (IMAGE_DIRECT_POSSESSIVE_REGEX.containsMatchIn(normalized)) {
-            val words = normalized.split(Regex("\\s+")).filter { it.isNotBlank() }
             return words.size in 2..8
+        }
+        // Short explicit "<Entity> rasm/foto/photo/image" lookup without verb
+        if (words.size in 2..6 && '?' !in normalized &&
+            Regex("\\b(rasm|rasmi|rasmlar|surat|surati|foto|fotosi|photo|picture|image|pic)\\b", RegexOption.IGNORE_CASE)
+                .containsMatchIn(normalized)
+        ) {
+            return true
         }
         return false
     }
 
     fun extractImageSearchQuery(rawPrompt: String): String {
         val fillerRegex = Regex(
-            "\\b(menga|manga|iltimos|bitta|bitda|bror|biror|bir|haqiqiy|asl|aniq|odam|odamning|narsa|narsaning|rasmini|rasmini|rasmlar|rasmlarini|rasmi|rasm|suratini|surati|surat|fotosini|fotosi|foto|ko'rinishi|korinishi|yubor|yuboring|tashla|tashlang|topib|top|ber|bering|ko'rsat|korsat|ko'rsating|qidir|chiqar|send|find|show|give|get|photo|picture|image|pic|of|me|a|an|the|найди|покажи|пришли|отправь|скинь|фото|картинку|картинка|изображение)\\b",
+            "\\b(menga|manga|iltimos|bitta|bitda|bror|biror|bir|haqiqiy|asl|aniq|yangi|eng|chiroyli|qani|" +
+                "haqida|haqidagi|odam|odamning|narsa|narsaning|" +
+                "rasmini|rasmlar|rasmlarini|rasmlari|rasmi|rasm|suratini|surati|surat|fotosini|fotosi|foto|ko'rinishi|korinishi|" +
+                "yuborib|yuboring|yubor|tashlab|tashlang|tashla|topib|toping|top|bering|ber|ko'rsatib|ko'rsating|ko'rsat|korsat|qidirib|qidir|chiqarib|chiqar|" +
+                "send|find|show|give|get|photo|picture|image|pic|of|me|a|an|the|" +
+                "найди|покажи|пришли|отправь|скинь|фото|картинку|картинка|изображение)\\b",
             RegexOption.IGNORE_CASE,
         )
         val stripped = normalizeUzbekQuery(rawPrompt)
@@ -242,6 +297,7 @@ class WebSearchGroundingClient(
         if (BOT_SELF_QUERY_REGEX.containsMatchIn(text)) return false
         val lower = text.lowercase(Locale.ROOT)
         if (FACTUAL_CUE_WORDS.any { it in lower }) return true
+        if (isCurrencyQuery(text)) return true
         if ('?' in text) {
             val words = lower.split(Regex("\\s+")).filter { it.isNotBlank() }
             return words.size >= 4
@@ -274,7 +330,7 @@ class WebSearchGroundingClient(
         return chosen.take(140).trim()
     }
 
-    suspend fun searchWeb(query: String, maxResults: Int = 5): WebSearchReport {
+    suspend fun searchWeb(query: String, maxResults: Int = 6): WebSearchReport {
         val normalizedQuery = normalizeUzbekQuery(query).take(260)
         val askedForSources = userRequestedSources(query)
         if (normalizedQuery.isBlank()) {
@@ -282,15 +338,17 @@ class WebSearchGroundingClient(
         }
         val searchKeywordQuery = buildSearchQuery(normalizedQuery)
         val isEduQuery = isUzbekEducationQuery(normalizedQuery)
+        val isCurrQuery = isCurrencyQuery(normalizedQuery)
 
         val items = withTimeoutOrNull(SEARCH_TIMEOUT_MS) {
             withContext(Dispatchers.IO) {
                 coroutineScope {
-                    // Single non-parallel DDG request avoids DDG 202 bot-challenge throttling
-                    val ddgDeferred = async {
-                        withTimeoutOrNull(2_400L) {
-                            runCatching { fetchDuckDuckGoHtml(searchKeywordQuery, 8) }.getOrDefault(emptyList())
-                        }.orEmpty()
+                    val cbuDeferred = async {
+                        if (!isCurrQuery) emptyList() else {
+                            withTimeoutOrNull(2_000L) {
+                                runCatching { fetchCbuExchangeRates(normalizedQuery) }.getOrDefault(emptyList())
+                            }.orEmpty()
+                        }
                     }
                     val uzEduDeferred = async {
                         if (!isEduQuery) emptyList() else {
@@ -299,22 +357,46 @@ class WebSearchGroundingClient(
                             }.orEmpty()
                         }
                     }
+                    val ddgDeferred = async {
+                        withTimeoutOrNull(2_200L) {
+                            runCatching { fetchDuckDuckGoHtml(searchKeywordQuery, 8) }.getOrDefault(emptyList())
+                        }.orEmpty()
+                    }
+                    val bingNewsDeferred = async {
+                        withTimeoutOrNull(2_200L) {
+                            runCatching { fetchBingNewsRss(searchKeywordQuery, 5) }.getOrDefault(emptyList())
+                        }.orEmpty()
+                    }
+                    val googleNewsDeferred = async {
+                        withTimeoutOrNull(2_200L) {
+                            runCatching { fetchGoogleNewsRss(searchKeywordQuery, 4) }.getOrDefault(emptyList())
+                        }.orEmpty()
+                    }
                     val uzWikiDeferred = async {
-                        withTimeoutOrNull(1_500L) {
+                        withTimeoutOrNull(1_600L) {
                             runCatching { fetchWikipediaSearch("uz", searchKeywordQuery, 2) }.getOrDefault(emptyList())
                         }.orEmpty()
                     }
                     val ruWikiDeferred = async {
-                        withTimeoutOrNull(1_500L) {
+                        withTimeoutOrNull(1_600L) {
                             runCatching { fetchWikipediaSearch("ru", searchKeywordQuery, 2) }.getOrDefault(emptyList())
+                        }.orEmpty()
+                    }
+                    val enWikiDeferred = async {
+                        withTimeoutOrNull(1_600L) {
+                            runCatching { fetchWikipediaSearch("en", searchKeywordQuery, 2) }.getOrDefault(emptyList())
                         }.orEmpty()
                     }
 
                     val rawMerged = ArrayList<WebSearchItem>()
+                    rawMerged.addAll(cbuDeferred.await())
                     rawMerged.addAll(uzEduDeferred.await())
                     rawMerged.addAll(ddgDeferred.await())
+                    rawMerged.addAll(bingNewsDeferred.await())
+                    rawMerged.addAll(googleNewsDeferred.await())
                     rawMerged.addAll(uzWikiDeferred.await())
                     rawMerged.addAll(ruWikiDeferred.await())
+                    rawMerged.addAll(enWikiDeferred.await())
 
                     val queryTokens = extractQueryTokens(normalizedQuery)
                     val ranked = deduplicateAndRank(
@@ -323,17 +405,25 @@ class WebSearchGroundingClient(
                         allowSocialLinks = askedForSources,
                     ).take(maxResults)
 
-                    // Fetch full readable text from top 2 pages so passing-score tables & exact facts are preserved
-                    val enrichedTop = withTimeoutOrNull(PAGE_FETCH_TIMEOUT_MS) {
-                        ranked.take(2).map { item ->
-                            async {
-                                val excerpt = runCatching { fetchCleanPageExcerpt(item.url) }.getOrDefault("")
-                                if (excerpt.isNotBlank()) item.copy(pageExcerpt = excerpt) else item
-                            }
-                        }.awaitAll()
-                    } ?: ranked.take(2)
+                    // Fetch full readable text from top 3 non-API web pages (passing-score tables & articles)
+                    val toEnrich = ranked.filter { !it.skipPageFetch && it.pageExcerpt.isBlank() }.take(3)
+                    val enrichedByUrl = if (toEnrich.isEmpty()) {
+                        emptyMap()
+                    } else {
+                        withTimeoutOrNull(PAGE_FETCH_TIMEOUT_MS) {
+                            toEnrich.map { item ->
+                                async {
+                                    val excerpt = runCatching { fetchCleanPageExcerpt(item.url) }.getOrDefault("")
+                                    item.url to excerpt
+                                }
+                            }.awaitAll().filter { it.second.isNotBlank() }.toMap()
+                        }.orEmpty()
+                    }
 
-                    enrichedTop + ranked.drop(2)
+                    ranked.map { item ->
+                        val excerpt = enrichedByUrl[item.url]
+                        if (!excerpt.isNullOrBlank()) item.copy(pageExcerpt = excerpt) else item
+                    }
                 }
             }
         }.orEmpty()
@@ -343,32 +433,44 @@ class WebSearchGroundingClient(
     }
 
     /**
-     * Ultra-fast direct lookup from Uzbekistan university admission databases (infoedu.uz & oliygoh.uz)
-     * so university majors & passing-score questions ALWAYS have verified tables under ~2.5s.
+     * Ultra-fast direct lookup for Uzbekistan OTM passing-score tables and live CBU currency rates.
      */
-    suspend fun searchUzbekEducationDirect(query: String): WebSearchReport {
+    suspend fun searchLiveUtilityDirect(query: String): WebSearchReport {
         val normalizedQuery = normalizeUzbekQuery(query).take(260)
         val askedForSources = userRequestedSources(query)
-        if (!isUzbekEducationQuery(normalizedQuery)) {
+        val isEdu = isUzbekEducationQuery(normalizedQuery)
+        val isCurr = isCurrencyQuery(normalizedQuery)
+        if (!isEdu && !isCurr) {
             return WebSearchReport(normalizedQuery, emptyList(), askedForSources)
         }
         val items = withTimeoutOrNull(EDU_PORTAL_TIMEOUT_MS) {
             withContext(Dispatchers.IO) {
                 coroutineScope {
-                    val candidates = runCatching { fetchUzbekEduPortalCandidates(normalizedQuery) }
-                        .getOrDefault(emptyList())
-                        .take(2)
-                    candidates.map { item ->
-                        async {
-                            val excerpt = runCatching { fetchCleanPageExcerpt(item.url) }.getOrDefault("")
-                            if (excerpt.isNotBlank()) item.copy(pageExcerpt = excerpt) else item
+                    val cbuDeferred = async {
+                        if (!isCurr) emptyList() else runCatching { fetchCbuExchangeRates(normalizedQuery) }.getOrDefault(emptyList())
+                    }
+                    val eduDeferred = async {
+                        if (!isEdu) emptyList() else {
+                            val candidates = runCatching { fetchUzbekEduPortalCandidates(normalizedQuery) }
+                                .getOrDefault(emptyList())
+                                .take(2)
+                            candidates.map { item ->
+                                async {
+                                    val excerpt = runCatching { fetchCleanPageExcerpt(item.url) }.getOrDefault("")
+                                    if (excerpt.isNotBlank()) item.copy(pageExcerpt = excerpt) else item
+                                }
+                            }.awaitAll().filter { it.pageExcerpt.isNotBlank() || it.snippet.isNotBlank() }
                         }
-                    }.awaitAll().filter { it.pageExcerpt.isNotBlank() || it.snippet.isNotBlank() }
+                    }
+                    cbuDeferred.await() + eduDeferred.await()
                 }
             }
         }.orEmpty()
         return WebSearchReport(normalizedQuery, items, askedForSources)
     }
+
+    suspend fun searchUzbekEducationDirect(query: String): WebSearchReport =
+        searchLiveUtilityDirect(query)
 
     fun formatPromptContext(report: WebSearchReport): String {
         if (!report.isNotEmpty) return ""
@@ -664,8 +766,9 @@ class WebSearchGroundingClient(
 
     private fun fetchWikipediaSearch(lang: String, query: String, limit: Int): List<WebSearchItem> {
         val encoded = URLEncoder.encode(query, "UTF-8")
+        val url = "https://$lang.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=$encoded&gsrlimit=$limit&prop=extracts&exintro=1&explaintext=1&exchars=750&utf8=1&format=json"
         val req = Request.Builder()
-            .url("https://$lang.wikipedia.org/w/api.php?action=query&list=search&srsearch=$encoded&srlimit=$limit&utf8=1&format=json")
+            .url(url)
             .header("User-Agent", "ShaftoliAgent/1.0 (Android)")
             .get()
             .build()
@@ -676,23 +779,169 @@ class WebSearchGroundingClient(
         }
         if (body.isBlank()) return emptyList()
 
-        val arr = runCatching {
-            JSONObject(body).optJSONObject("query")?.optJSONArray("search")
+        val pagesObj = runCatching {
+            JSONObject(body).optJSONObject("query")?.optJSONObject("pages")
         }.getOrNull() ?: return emptyList()
 
-        val out = mutableListOf<WebSearchItem>()
-        for (i in 0 until arr.length()) {
-            val item = arr.optJSONObject(i) ?: continue
+        val pages = ArrayList<Pair<Int, WebSearchItem>>()
+        val keys = pagesObj.keys()
+        while (keys.hasNext()) {
+            val item = pagesObj.optJSONObject(keys.next()) ?: continue
             val title = item.optString("title").trim()
             if (title.isBlank()) continue
-            val snippet = cleanHtmlText(item.optString("snippet"))
+            val extract = item.optString("extract").replace(Regex("\\s+"), " ").trim()
             val slug = URLEncoder.encode(title.replace(' ', '_'), "UTF-8")
-            out.add(
-                WebSearchItem(
+            val order = item.optInt("index", 99)
+            pages.add(
+                order to WebSearchItem(
                     title = "$title (Wikipedia)",
-                    snippet = snippet,
+                    snippet = extract.take(240),
                     url = "https://$lang.wikipedia.org/wiki/$slug",
                     source = "Wikipedia-$lang",
+                    pageExcerpt = extract,
+                    authorityScore = 15,
+                    skipPageFetch = extract.length >= 180,
+                )
+            )
+        }
+        return pages.sortedBy { it.first }.map { it.second }
+    }
+
+    private fun fetchCbuExchangeRates(query: String): List<WebSearchItem> {
+        val req = Request.Builder()
+            .url("https://cbu.uz/uz/arkhiv-kursov-valyut/json/")
+            .header("User-Agent", USER_AGENT)
+            .get()
+            .build()
+        val body = httpClient.newCall(req).execute().use { resp ->
+            if (resp.code != 200) return emptyList()
+            readBoundedUtf8(resp, 120_000)
+        }
+        return parseCbuRatesJson(body, query)
+    }
+
+    private fun extractJsonStringField(jsonBlock: String, key: String): String {
+        val m = Regex("""\"${Regex.escape(key)}\"\s*:\s*\"((?:\\.|[^"\\])*)\"""").find(jsonBlock) ?: return ""
+        return m.groupValues[1]
+            .replace("\\\"", "\"")
+            .replace("\\\\", "\\")
+            .replace("\\/", "/")
+            .trim()
+    }
+
+    internal fun parseCbuRatesJson(jsonBody: String, query: String): List<WebSearchItem> {
+        if (jsonBody.isBlank()) return emptyList()
+        val lowerQ = query.lowercase(Locale.ROOT)
+        val majorCodes = linkedSetOf("USD", "EUR", "RUB", "GBP", "KZT", "CNY", "TRY")
+        val objectBlocks = Regex("""\{[^{}]+\}""").findAll(jsonBody).map { it.value }.toList()
+        if (objectBlocks.isEmpty()) return emptyList()
+
+        val dateStr = extractJsonStringField(objectBlocks.first(), "Date")
+        val lines = ArrayList<String>()
+
+        for (block in objectBlocks) {
+            val ccy = extractJsonStringField(block, "Ccy").uppercase(Locale.ROOT)
+            val nameUz = extractJsonStringField(block, "CcyNm_UZ")
+                .ifBlank { extractJsonStringField(block, "CcyNm_EN") }
+            val nominal = extractJsonStringField(block, "Nominal").ifBlank { "1" }
+            val rate = extractJsonStringField(block, "Rate")
+            val diff = extractJsonStringField(block, "Diff")
+            if (ccy.isBlank() || rate.isBlank()) continue
+
+            val requestedExplicitly = ccy.lowercase(Locale.ROOT) in lowerQ ||
+                (nameUz.length >= 4 && nameUz.lowercase(Locale.ROOT).take(5) in lowerQ)
+            if (ccy in majorCodes || requestedExplicitly) {
+                val diffLabel = if (diff.startsWith("-")) diff else "+$diff"
+                lines.add("$nominal $nameUz ($ccy) = $rate so'm ($diffLabel)")
+            }
+        }
+        if (lines.isEmpty()) return emptyList()
+        val excerpt = buildString {
+            appendLine("O'zbekiston Markaziy banki (cbu.uz) rasmiy valyuta kurslari${if (dateStr.isNotBlank()) " (Sana: $dateStr)" else ""}:")
+            lines.forEach { appendLine("• $it") }
+        }.trim()
+        return listOf(
+            WebSearchItem(
+                title = "Markaziy bank rasmiy valyuta kurslari ($dateStr)",
+                snippet = lines.take(3).joinToString(" | "),
+                url = "https://cbu.uz/uz/",
+                source = "CBU.uz",
+                pageExcerpt = excerpt,
+                authorityScore = 120,
+                skipPageFetch = true,
+            )
+        )
+    }
+
+    private fun fetchBingNewsRss(query: String, limit: Int): List<WebSearchItem> {
+        val encoded = URLEncoder.encode(query, "UTF-8")
+        val req = Request.Builder()
+            .url("https://www.bing.com/news/search?q=$encoded&format=rss")
+            .header("User-Agent", USER_AGENT)
+            .header("Accept-Language", "uz-UZ,uz;q=0.9,ru;q=0.8,en;q=0.7")
+            .get()
+            .build()
+        val xml = httpClient.newCall(req).execute().use { resp ->
+            if (resp.code != 200) return emptyList()
+            readBoundedUtf8(resp, 180_000)
+        }
+        return parseRssNewsItems(xml, sourceName = "BingNews", limit = limit, unwrapBingUrl = true)
+    }
+
+    private fun fetchGoogleNewsRss(query: String, limit: Int): List<WebSearchItem> {
+        val encoded = URLEncoder.encode(query, "UTF-8")
+        val req = Request.Builder()
+            .url("https://news.google.com/rss/search?q=$encoded&hl=uz&gl=UZ&ceid=UZ:uz")
+            .header("User-Agent", USER_AGENT)
+            .get()
+            .build()
+        val xml = httpClient.newCall(req).execute().use { resp ->
+            if (resp.code != 200) return emptyList()
+            readBoundedUtf8(resp, 180_000)
+        }
+        return parseRssNewsItems(xml, sourceName = "GoogleNews", limit = limit, unwrapBingUrl = false)
+    }
+
+    internal fun parseRssNewsItems(
+        xml: String,
+        sourceName: String,
+        limit: Int = 5,
+        unwrapBingUrl: Boolean = false,
+    ): List<WebSearchItem> {
+        if (xml.isBlank()) return emptyList()
+        val itemRegex = Regex("(?is)<item>(.*?)</item>")
+        val titleRegex = Regex("(?is)<title>(?:<!\\[CDATA\\[)?(.*?)(?:\\]\\]>)?</title>")
+        val linkRegex = Regex("(?is)<link>(?:<!\\[CDATA\\[)?(.*?)(?:\\]\\]>)?</link>")
+        val descRegex = Regex("(?is)<description>(?:<!\\[CDATA\\[)?(.*?)(?:\\]\\]>)?</description>")
+        val pubDateRegex = Regex("(?is)<pubDate>(.*?)</pubDate>")
+
+        val out = ArrayList<WebSearchItem>()
+        for (m in itemRegex.findAll(xml)) {
+            if (out.size >= limit) break
+            val block = m.groupValues[1]
+            val title = cleanHtmlText(titleRegex.find(block)?.groupValues?.getOrNull(1).orEmpty())
+            var link = cleanHtmlText(linkRegex.find(block)?.groupValues?.getOrNull(1).orEmpty())
+            if (title.isBlank() || !link.startsWith("http")) continue
+            if (unwrapBingUrl) {
+                val urlParam = Regex("""[?&]url=([^&]+)""").find(link)?.groupValues?.getOrNull(1)
+                if (!urlParam.isNullOrBlank()) {
+                    link = runCatching { URLDecoder.decode(urlParam, "UTF-8") }.getOrDefault(link)
+                }
+            }
+            val desc = cleanHtmlText(descRegex.find(block)?.groupValues?.getOrNull(1).orEmpty())
+            val pubDate = cleanHtmlText(pubDateRegex.find(block)?.groupValues?.getOrNull(1).orEmpty())
+            val snippet = listOfNotNull(
+                pubDate.takeIf { it.isNotBlank() }?.let { "[$it]" },
+                desc.takeIf { it.isNotBlank() && it != title },
+            ).joinToString(" ").take(380)
+
+            out.add(
+                WebSearchItem(
+                    title = title,
+                    snippet = snippet,
+                    url = link,
+                    source = sourceName,
+                    skipPageFetch = "news.google.com" in link,
                 )
             )
         }
@@ -751,6 +1000,7 @@ class WebSearchGroundingClient(
             .replace("&quot;", "\"")
             .replace("&#39;", "'")
             .replace("&apos;", "'")
+            .replace("&#x27;", "'")
             .replace("&lt;", "<")
             .replace("&gt;", ">")
             .replace("&nbsp;", " ")
@@ -762,25 +1012,39 @@ class WebSearchGroundingClient(
         val searchQuery = extractImageSearchQuery(rawPrompt)
         if (searchQuery.isBlank()) return null
 
-        val candidates = withTimeoutOrNull(5_500L) {
+        val candidates = withTimeoutOrNull(3_200L) {
             withContext(Dispatchers.IO) {
                 coroutineScope {
                     val bingDeferred = async {
-                        runCatching { fetchBingImageCandidates(searchQuery) }.getOrDefault(emptyList())
+                        withTimeoutOrNull(2_400L) {
+                            runCatching { fetchBingImageCandidates(searchQuery) }.getOrDefault(emptyList())
+                        }.orEmpty()
                     }
                     val wikiUzDeferred = async {
-                        runCatching { fetchWikipediaPageImages("uz", searchQuery) }.getOrDefault(emptyList())
+                        withTimeoutOrNull(1_700L) {
+                            runCatching { fetchWikipediaPageImages("uz", searchQuery) }.getOrDefault(emptyList())
+                        }.orEmpty()
+                    }
+                    val wikiRuDeferred = async {
+                        withTimeoutOrNull(1_700L) {
+                            runCatching { fetchWikipediaPageImages("ru", searchQuery) }.getOrDefault(emptyList())
+                        }.orEmpty()
                     }
                     val wikiEnDeferred = async {
-                        runCatching { fetchWikipediaPageImages("en", searchQuery) }.getOrDefault(emptyList())
+                        withTimeoutOrNull(1_700L) {
+                            runCatching { fetchWikipediaPageImages("en", searchQuery) }.getOrDefault(emptyList())
+                        }.orEmpty()
                     }
                     val commonsDeferred = async {
-                        runCatching { fetchWikimediaCommonsImages(searchQuery) }.getOrDefault(emptyList())
+                        withTimeoutOrNull(1_700L) {
+                            runCatching { fetchWikimediaCommonsImages(searchQuery) }.getOrDefault(emptyList())
+                        }.orEmpty()
                     }
 
                     val merged = ArrayList<WebImageCandidate>()
                     merged.addAll(bingDeferred.await())
                     merged.addAll(wikiUzDeferred.await())
+                    merged.addAll(wikiRuDeferred.await())
                     merged.addAll(wikiEnDeferred.await())
                     merged.addAll(commonsDeferred.await())
 
@@ -795,63 +1059,159 @@ class WebSearchGroundingClient(
 
         if (candidates.isEmpty()) return null
 
-        return withContext(Dispatchers.IO) {
-            for (cand in candidates.take(6)) {
-                val downloaded = runCatching { downloadValidRasterImage(cand.imageUrl) }.getOrNull()
-                if (downloaded != null) {
-                    return@withContext DownloadedWebImage(
-                        bytes = downloaded.first,
-                        mimeType = downloaded.second,
-                        candidate = cand,
-                    )
+        // Parallel batch download (highest-scored first in each batch) with fast Bing turl CDN fallback
+        return withTimeoutOrNull(4_200L) {
+            withContext(Dispatchers.IO) {
+                for (batch in candidates.take(6).chunked(3)) {
+                    val fetched = coroutineScope {
+                        batch.map { cand ->
+                            async {
+                                val bytesAndMime = runCatching { downloadValidRasterImage(cand.imageUrl) }.getOrNull()
+                                    ?: cand.fallbackUrl.takeIf { it.startsWith("http") }?.let { thumb ->
+                                        runCatching { downloadValidRasterImage(thumb) }.getOrNull()
+                                    }
+                                bytesAndMime?.let { (bytes, mime) ->
+                                    DownloadedWebImage(bytes = bytes, mimeType = mime, candidate = cand)
+                                }
+                            }
+                        }.awaitAll()
+                    }
+                    val winner = fetched.firstOrNull { it != null }
+                    if (winner != null) return@withContext winner
                 }
+                null
             }
-            null
         }
     }
 
-    internal fun parseBingImageCandidates(html: String): List<WebImageCandidate> {
+    internal fun parseBingImageCandidates(html: String, query: String = ""): List<WebImageCandidate> {
         if (html.isBlank()) return emptyList()
-        val murlRegex = Regex("""murl&quot;:&quot;(https?://[^&]+)&quot;""")
-        val titleRegex = Regex("""t&quot;:&quot;([^&]{2,120})&quot;""")
-        val urls = murlRegex.findAll(html).toList()
-        val titles = titleRegex.findAll(html).toList()
+        val queryTokens = extractQueryTokens(query)
         val out = ArrayList<WebImageCandidate>()
-        for ((idx, m) in urls.withIndex()) {
-            if (out.size >= 10) break
-            val imgUrl = m.groupValues[1].trim()
-            val low = imgUrl.lowercase(Locale.ROOT)
-            if (low.endsWith(".svg") || ".svg?" in low || low.endsWith(".gif")) continue
+        val seenUrls = HashSet<String>()
+
+        // Primary format from /images/async: class="iusc" ... m="{...}"
+        val cardRegex = Regex("""\bm="([^"]*murl[^"]*)"""", RegexOption.IGNORE_CASE)
+        for (m in cardRegex.findAll(html)) {
+            if (out.size >= 12) break
+            val jsonRaw = cleanHtmlTextPreservingNewlines(m.groupValues[1])
+            val imgUrl = extractJsonStringField(jsonRaw, "murl")
+            if (!imgUrl.startsWith("http") || !seenUrls.add(imgUrl)) continue
+            if (isSkippedImageUrl(imgUrl)) continue
             val domain = extractDomain(imgUrl)
-            val title = titles.getOrNull(idx)?.groupValues?.getOrNull(1)
-                ?.let { cleanHtmlText(it) }
-                .orEmpty()
-            val bonus = if ("wikimedia.org" in domain || "wikipedia.org" in domain) 10 else 0
+            if (isWatermarkDomain(domain)) continue
+            val thumbUrl = extractJsonStringField(jsonRaw, "turl").takeIf { it.startsWith("http") }.orEmpty()
+            val title = cleanHtmlText(extractJsonStringField(jsonRaw, "t"))
+            val pageUrl = extractJsonStringField(jsonRaw, "purl")
+            val score = computeImageRelevanceScore(
+                title = title,
+                imageUrl = imgUrl,
+                pageUrl = pageUrl,
+                domain = domain,
+                queryTokens = queryTokens,
+                baseScore = 78 - out.size * 2,
+            )
             out.add(
                 WebImageCandidate(
                     imageUrl = imgUrl,
                     title = title,
                     sourceDomain = domain,
-                    score = 70 - idx + bonus,
+                    pageUrl = pageUrl,
+                    fallbackUrl = thumbUrl,
+                    score = score,
+                )
+            )
+        }
+        if (out.isNotEmpty()) return out
+
+        // Legacy escaped format fallback (also preserves unit-test compatibility)
+        val murlRegex = Regex("""murl&quot;:&quot;(https?://[^&]+)&quot;""")
+        val titleRegex = Regex("""t&quot;:&quot;([^&]{2,120})&quot;""")
+        val urls = murlRegex.findAll(html).toList()
+        val titles = titleRegex.findAll(html).toList()
+        for ((idx, m) in urls.withIndex()) {
+            if (out.size >= 10) break
+            val imgUrl = m.groupValues[1].trim()
+            if (!seenUrls.add(imgUrl) || isSkippedImageUrl(imgUrl)) continue
+            val domain = extractDomain(imgUrl)
+            if (isWatermarkDomain(domain)) continue
+            val title = titles.getOrNull(idx)?.groupValues?.getOrNull(1)
+                ?.let { cleanHtmlText(it) }
+                .orEmpty()
+            val score = computeImageRelevanceScore(
+                title = title,
+                imageUrl = imgUrl,
+                pageUrl = "",
+                domain = domain,
+                queryTokens = queryTokens,
+                baseScore = 70 - idx,
+            )
+            out.add(
+                WebImageCandidate(
+                    imageUrl = imgUrl,
+                    title = title,
+                    sourceDomain = domain,
+                    score = score,
                 )
             )
         }
         return out
     }
 
+    private fun isSkippedImageUrl(url: String): Boolean {
+        val low = url.lowercase(Locale.ROOT)
+        return low.endsWith(".svg") || ".svg?" in low || low.endsWith(".gif") || low.endsWith(".ico")
+    }
+
+    private fun isWatermarkDomain(domain: String): Boolean {
+        val low = domain.lowercase(Locale.ROOT)
+        return WATERMARK_STOCK_DOMAINS.any { d -> low == d || low.endsWith(".$d") }
+    }
+
+    private fun computeImageRelevanceScore(
+        title: String,
+        imageUrl: String,
+        pageUrl: String,
+        domain: String,
+        queryTokens: List<String>,
+        baseScore: Int,
+    ): Int {
+        var score = baseScore
+        val lowDomain = domain.lowercase(Locale.ROOT)
+        if ("wikimedia.org" in lowDomain || "wikipedia.org" in lowDomain) score += 12
+        if (lowDomain.endsWith(".uz") || lowDomain.endsWith(".gov") || lowDomain.endsWith(".edu")) score += 6
+        if (queryTokens.isNotEmpty()) {
+            val haystack = "$title $imageUrl $pageUrl $lowDomain".lowercase(Locale.ROOT)
+            var hits = 0
+            for (tok in queryTokens) {
+                val root = tok.replace("'", "").take(6)
+                if (root.length >= 3 && (tok in haystack || root in haystack)) {
+                    hits++
+                    score += 18
+                }
+            }
+            if (hits == queryTokens.size) {
+                score += 24
+            } else if (hits == 0) {
+                score -= 22
+            }
+        }
+        return score
+    }
+
     private fun fetchBingImageCandidates(query: String): List<WebImageCandidate> {
         val encoded = URLEncoder.encode(query, "UTF-8")
         val req = Request.Builder()
-            .url("https://www.bing.com/images/search?q=$encoded&adlt=moderate")
+            .url("https://www.bing.com/images/async?q=$encoded&first=1&count=12&adlt=moderate")
             .header("User-Agent", USER_AGENT)
             .header("Accept-Language", "uz-UZ,uz;q=0.9,ru;q=0.8,en;q=0.7")
             .get()
             .build()
-        val html = httpClient.newCall(req).execute().use { resp ->
+        val html = fastImageClient.newCall(req).execute().use { resp ->
             if (resp.code != 200) return emptyList()
             readBoundedUtf8(resp, 240_000)
         }
-        return parseBingImageCandidates(html)
+        return parseBingImageCandidates(html, query)
     }
 
     private fun fetchWikipediaPageImages(lang: String, query: String): List<WebImageCandidate> {
@@ -862,7 +1222,7 @@ class WebSearchGroundingClient(
             .header("User-Agent", "ShaftoliAgent/1.0 (Android)")
             .get()
             .build()
-        val body = httpClient.newCall(req).execute().use { resp ->
+        val body = fastImageClient.newCall(req).execute().use { resp ->
             if (resp.code != 200) return emptyList()
             resp.body?.string().orEmpty()
         }
@@ -870,20 +1230,29 @@ class WebSearchGroundingClient(
             JSONObject(body).optJSONObject("query")?.optJSONObject("pages")
         }.getOrNull() ?: return emptyList()
 
+        val queryTokens = extractQueryTokens(query)
         val out = ArrayList<WebImageCandidate>()
         val keys = pagesObj.keys()
         while (keys.hasNext()) {
             val page = pagesObj.optJSONObject(keys.next()) ?: continue
             val thumbUrl = page.optJSONObject("thumbnail")?.optString("source")?.trim().orEmpty()
-            if (!thumbUrl.startsWith("http") || ".svg" in thumbUrl.lowercase(Locale.ROOT)) continue
+            if (!thumbUrl.startsWith("http") || isSkippedImageUrl(thumbUrl)) continue
             val title = page.optString("title").trim()
             val idx = page.optInt("index", 5)
+            val score = computeImageRelevanceScore(
+                title = title,
+                imageUrl = thumbUrl,
+                pageUrl = "",
+                domain = "$lang.wikipedia.org",
+                queryTokens = queryTokens,
+                baseScore = 72 - idx * 4,
+            )
             out.add(
                 WebImageCandidate(
                     imageUrl = thumbUrl,
                     title = title,
                     sourceDomain = "$lang.wikipedia.org",
-                    score = 68 - idx * 3,
+                    score = score,
                 )
             )
         }
@@ -898,7 +1267,7 @@ class WebSearchGroundingClient(
             .header("User-Agent", "ShaftoliAgent/1.0 (Android)")
             .get()
             .build()
-        val body = httpClient.newCall(req).execute().use { resp ->
+        val body = fastImageClient.newCall(req).execute().use { resp ->
             if (resp.code != 200) return emptyList()
             resp.body?.string().orEmpty()
         }
@@ -906,6 +1275,7 @@ class WebSearchGroundingClient(
             JSONObject(body).optJSONObject("query")?.optJSONObject("pages")
         }.getOrNull() ?: return emptyList()
 
+        val queryTokens = extractQueryTokens(query)
         val out = ArrayList<WebImageCandidate>()
         val keys = pagesObj.keys()
         while (keys.hasNext()) {
@@ -916,12 +1286,21 @@ class WebSearchGroundingClient(
             val imgUrl = info.optString("thumburl").takeIf { it.isNotBlank() }
                 ?: info.optString("url").takeIf { it.isNotBlank() }
                 ?: continue
+            val title = page.optString("title").removePrefix("File:").substringBeforeLast('.')
+            val score = computeImageRelevanceScore(
+                title = title,
+                imageUrl = imgUrl,
+                pageUrl = "",
+                domain = "commons.wikimedia.org",
+                queryTokens = queryTokens,
+                baseScore = 58,
+            )
             out.add(
                 WebImageCandidate(
                     imageUrl = imgUrl,
-                    title = page.optString("title").removePrefix("File:").substringBeforeLast('.'),
+                    title = title,
                     sourceDomain = "commons.wikimedia.org",
-                    score = 58,
+                    score = score,
                 )
             )
         }
@@ -935,7 +1314,7 @@ class WebSearchGroundingClient(
             .header("Accept", "image/jpeg,image/png,image/webp,image/*;q=0.8")
             .get()
             .build()
-        httpClient.newCall(req).execute().use { resp ->
+        fastImageClient.newCall(req).execute().use { resp ->
             if (resp.code != 200) return null
             val contentType = resp.header("Content-Type").orEmpty().substringBefore(';').trim().lowercase(Locale.ROOT)
             if (contentType.isNotBlank() && (!contentType.startsWith("image/") || "svg" in contentType || "gif" in contentType)) {

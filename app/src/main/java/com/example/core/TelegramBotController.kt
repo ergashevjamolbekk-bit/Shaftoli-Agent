@@ -886,6 +886,7 @@ object TelegramBotController {
             var lastPublishTimeMs = 0L
             var editCooldownUntilMs = 0L
             var latestAccumulated = ""
+            var handledDirectMedia = false
 
             withTimeout(PER_MESSAGE_TURN_TIMEOUT_MS) {
                 val snapshotHistory = store.getHistory(chatKey)
@@ -1009,6 +1010,7 @@ object TelegramBotController {
                     )
                     val botLabel = cfg.botUsername.takeIf { it.isNotBlank() }?.let { "@$it" } ?: "Telegram Bot"
                     _uiState.update { it.copy(statusText = "Faol ($botLabel) — Ilova ichida ishlamoqda", lastError = null) }
+                    handledDirectMedia = true
                     return@withTimeout
                 }
 
@@ -1087,6 +1089,7 @@ object TelegramBotController {
                     }
                     val botLabel = cfg.botUsername.takeIf { it.isNotBlank() }?.let { "@$it" } ?: "Telegram Bot"
                     _uiState.update { it.copy(statusText = "Faol ($botLabel) — Ilova ichida ishlamoqda", lastError = null) }
+                    handledDirectMedia = true
                     return@withTimeout
                 }
 
@@ -1153,6 +1156,8 @@ object TelegramBotController {
                     }
                 }
             }
+
+            if (handledDirectMedia) return
 
             val finalReply = sanitizeTelegramPlainText(
                 latestAccumulated.trim().ifBlank {

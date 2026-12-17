@@ -280,8 +280,8 @@ class OpenAiCompatibleClient(
             )
         }
 
-        val preloadedEduReport = if (imageBytes == null && webSearchClient.isUzbekEducationQuery(userText)) {
-            runCatching { webSearchClient.searchUzbekEducationDirect(userText) }.getOrNull()
+        val preloadedEduReport = if (imageBytes == null && (webSearchClient.isUzbekEducationQuery(userText) || webSearchClient.isCurrencyQuery(userText))) {
+            runCatching { webSearchClient.searchLiveUtilityDirect(userText) }.getOrNull()
         } else {
             null
         }

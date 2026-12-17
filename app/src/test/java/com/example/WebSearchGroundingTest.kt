@@ -214,4 +214,62 @@ class WebSearchGroundingTest {
         )
         assertEquals("Alisher Navoiy portreti", parsed[0].title)
     }
+
+    @Test
+    fun `parseBingImageCandidates parses iusc async JSON cards skips watermarks and ranks exact query matches first`() {
+        val asyncHtml = """
+            <div class="imgpt">
+              <a class="iusc" m="{&quot;purl&quot;:&quot;https://www.shutterstock.com/photo&quot;,&quot;murl&quot;:&quot;https://image.shutterstock.com/registon.jpg&quot;,&quot;turl&quot;:&quot;https://ts1.mm.bing.net/th?id=OIP.skip&quot;,&quot;t&quot;:&quot;Registon Shutterstock&quot;}"></a>
+              <a class="iusc" m="{&quot;purl&quot;:&quot;https://example.org/other&quot;,&quot;murl&quot;:&quot;https://example.org/mosque.jpg&quot;,&quot;turl&quot;:&quot;https://ts1.mm.bing.net/th?id=OIP.other&quot;,&quot;t&quot;:&quot;Architecture photo&quot;}"></a>
+              <a class="iusc" m="{&quot;purl&quot;:&quot;https://uz.wikipedia.org/wiki/Registon&quot;,&quot;murl&quot;:&quot;https://upload.wikimedia.org/registon_samarqand.jpg&quot;,&quot;turl&quot;:&quot;https://ts2.mm.bing.net/th?id=OIP.best&quot;,&quot;t&quot;:&quot;Samarqand Registon maydoni&quot;}"></a>
+            </div>
+        """.trimIndent()
+
+        val candidates = client.parseBingImageCandidates(asyncHtml, "Samarqand Registon")
+        assertEquals(2, candidates.size)
+        val best = candidates.maxBy { it.score }
+        assertEquals("https://upload.wikimedia.org/registon_samarqand.jpg", best.imageUrl)
+        assertEquals("https://ts2.mm.bing.net/th?id=OIP.best", best.fallbackUrl)
+        assertFalse(candidates.any { "shutterstock" in it.sourceDomain })
+    }
+
+    @Test
+    fun `short image lookup queries match without excluding normal rasm queries while ignoring photo questions`() {
+        assertTrue(client.isImageSearchRequest("Samarqand Registon rasm"))
+        assertTrue(client.isImageSearchRequest("BMW M5 foto"))
+        assertFalse(client.isImageSearchRequest("Rasmda qaysi bino ko'rsatilgan?"))
+        assertEquals("Samarqand Registon", client.extractImageSearchQuery("Samarqand Registon haqida rasm"))
+    }
+
+    @Test
+    fun `isCurrencyQuery parseCbuRatesJson and parseRssNewsItems extract live official rates and unwrapped news links`() {
+        assertTrue(client.isCurrencyQuery("Bugun dollar kursi qancha?"))
+        assertFalse(client.isCurrencyQuery("Samarqand ob-havosi"))
+
+        val cbuJson = """
+            [
+              {"Ccy":"USD","CcyNm_UZ":"AQSH dollari","Nominal":"1","Rate":"12198.58","Diff":"-12.40","Date":"15.12.2026"},
+              {"Ccy":"EUR","CcyNm_UZ":"EVRO","Nominal":"1","Rate":"13980.10","Diff":"45.00","Date":"15.12.2026"}
+            ]
+        """.trimIndent()
+        val cbuItems = client.parseCbuRatesJson(cbuJson, "dollar kursi")
+        assertEquals(1, cbuItems.size)
+        assertTrue(cbuItems[0].pageExcerpt.contains("12198.58"))
+        assertTrue(cbuItems[0].pageExcerpt.contains("15.12.2026"))
+
+        val rssXml = """
+            <rss><channel><item>
+              <title>Yangi ta&#39;lim qarori e&#39;lon qilindi</title>
+              <link>https://www.bing.com/news/apiclick.aspx?ref=FexRss&amp;url=https%3a%2f%2fkun.uz%2fnews%2f2026%2f12%2f15%2fqaror&amp;c=abc</link>
+              <description>Oliy ta&#39;lim kvotalari tasdiqlandi.</description>
+              <pubDate>Tue, 15 Dec 2026 10:00:00 GMT</pubDate>
+            </item></channel></rss>
+        """.trimIndent()
+        val newsItems = client.parseRssNewsItems(rssXml, "BingNews", unwrapBingUrl = true)
+        assertEquals(1, newsItems.size)
+        assertEquals("https://kun.uz/news/2026/12/15/qaror", newsItems[0].url)
+        assertTrue(newsItems[0].title.contains("ta'lim qarori"))
+        assertTrue(newsItems[0].snippet.contains("Oliy ta'lim kvotalari"))
+    }
 }
+
